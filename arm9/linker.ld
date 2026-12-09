@@ -47,6 +47,8 @@ SECTIONS
         i2c.o(.text*)
         arm9_exception_handlers.o(.text*)
         KEEP(*(.large_patch.readFileSHA256Vtab11))
+        raw_source_runtime.o(.text* .rodata* .data*)
+        raw_source_bridges.o(.text*)
         KEEP (*(.emunand_patch))
 
         *(.arm9_exception_handlers.rodata*)
@@ -70,9 +72,12 @@ SECTIONS
         chainloader.o(.bss* COMMON)
         i2c.o(.bss* COMMON)
         arm9_exception_handlers.o(.bss* COMMON)
+        raw_source_runtime.o(.bss* COMMON)
         . = ALIGN(32);
         PROVIDE (__itcm_end__ = ABSOLUTE(.));
     } >itcm :NONE
+
+    ASSERT(__itcm_end__ <= __itcm_stack_bottom__, "ARM9 resident code overlaps exception stack")
 
     .text :
     {

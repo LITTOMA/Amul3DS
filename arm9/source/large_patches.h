@@ -51,6 +51,7 @@ extern u32 readFileSHA256Vtab11PatchProcessPtr;
 extern const u8 rawImgDiagPatch[], rawImgBackendPatch[];
 extern const u8 rawImgOpenCaptureHook[], rawImgInstalledStatePostInitHook[];
 extern const u8 rawImgRawFactoryOpen[], rawImgRawFactoryRelease[];
+extern const u8 rawImgRawFactoryVtable[];
 extern const u8 rawImgRawFactoryOpenFailed[];
 extern const u8 rawImgRawFileReadContinue[];
 extern const u8 rawImgRawFileGetSize[], rawImgContentSizeCompareHook[];

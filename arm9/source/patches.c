@@ -42,6 +42,7 @@
 #include "fmt.h"
 #include "arm9_exception_handlers.h"
 #include "large_patches.h"
+#include "raw_source.h"
 
 #define K11EXT_VA         0x70000000
 
@@ -1152,8 +1153,17 @@ static bool rawImgInstallNcchFileDiagnostic(u8 *pos, u32 size,
     const bool singleVtableDigest =
         (profile->flags & RAWIMG_PROFILE_SINGLE_VTABLE_DIGEST) != 0;
 
+    // The complete SD path/open/close ABI has been recovered for the common
+    // 11.8-11.17 Process9 implementation used by both Old and New 3DS.  Older
+    // profiles retain the reboot-pinned backend until their exact lifecycle
+    // entry points have been independently verified.
+    const bool lazyRawSource =
+        profile->allocatorVeneerAddress == 0x0802B0CC &&
+        profile->openAllocationCaptureCallAddress == 0x08078F52 &&
+        profile->factoryNoopReleaseAddress == 0x08028938;
+
     u32 openHookAddress = command45HandlerAddress +
-                          (u32)(rawImgOpenCaptureHook - rawImgDiagPatch);
+        (u32)(rawImgOpenCaptureHook - rawImgDiagPatch);
     u32 installedStateHookAddress = command45HandlerAddress +
         (u32)(rawImgInstalledStatePostInitHook - rawImgDiagPatch);
     u32 contentSizeCompareHookAddress = command45HandlerAddress +
@@ -1168,6 +1178,31 @@ static bool rawImgInstallNcchFileDiagnostic(u8 *pos, u32 size,
     u16 installedContentHookCall[2];
     u16 installedDigestMode1HookCall[2];
     u16 installedDigestMode0HookCall[2];
+    const u32 lazyCommandStub[2] = {
+        0xE51FF004, (u32)rawSourceCommandBridge, // ldr pc, [pc, #-4]
+    };
+    const u32 lazyCaptureStub[2] = {
+        0xE51FF004, (u32)rawSourceCaptureBridge, // ldr pc, [pc, #-4]
+    };
+    const u32 lazyNcchReturnStub[2] = {
+        0xE51FF004, (u32)rawSourceNcchReturnBridge, // ldr pc, [pc, #-4]
+    };
+    // InstalledTitleState's NCCH return path (identical in 11.8-11.17):
+    // `mov r0, sp; str r5, [r4, #12]` stores the NCCH into factory+0x0C.
+    static const u16 expectedNcchReturnStore[2] = { 0x4668, 0x60E5 };
+    const u32 ncchReturnStoreAddress = 0x0806C59E;
+    // The lazy command stub makes the old Thumb command body dead code.
+    const u32 lazyNcchReturnStubDelta = sizeof(lazyCommandStub);
+    u32 ncchReturnStoreOffset = 0;
+    u16 ncchReturnHookCall[2];
+    const bool hookNcchReturn = lazyRawSource &&
+        rawImgResolveRangeOffset(ncchReturnStoreAddress, process9MemAddr,
+                                 size, sizeof(expectedNcchReturnStore),
+                                 &ncchReturnStoreOffset) &&
+        memcmp(pos + ncchReturnStoreOffset, expectedNcchReturnStore,
+               sizeof(expectedNcchReturnStore)) == 0 &&
+        rawImgMakeThumbBlx(ncchReturnHookCall, ncchReturnStoreAddress,
+                           command45HandlerAddress + lazyNcchReturnStubDelta);
     if(!rawImgMakeThumbBlx(openHookCall,
                            profile->openAllocationCaptureCallAddress,
                            openHookAddress) ||
@@ -1218,16 +1253,88 @@ static bool rawImgInstallNcchFileDiagnostic(u8 *pos, u32 size,
     rawImgBackendRawFileVtablePtr = backendAddress + 4;
     rawImgBackendInnerReadPtr = backendAddress +
         (u32)(rawImgBackendInnerRead - rawImgBackendPatch) + 1;
-    rawImgBackendExtendedReadPtr = backendAddress +
-        (u32)(rawImgBackendRead - rawImgBackendPatch) + 1;
+    rawImgBackendExtendedReadPtr = lazyRawSource ? (u32)rawSourceRead :
+        backendAddress + (u32)(rawImgBackendRead - rawImgBackendPatch) + 1;
     rawImgBackendSpecialReadPtr = command45HandlerAddress +
         (u32)(rawImgRawFactoryOpenFailed - rawImgDiagPatch) + 1;
     rawImgBackendReadContinuePtr = command45HandlerAddress +
         (u32)(rawImgRawFileReadContinue - rawImgDiagPatch) + 1;
     rawImgBackendGetSizePtr = command45HandlerAddress +
         (u32)(rawImgRawFileGetSize - rawImgDiagPatch) + 1;
+
+    // Heap diagnostics read the global heap object and its free-list table
+    // from the literals of the verified 11.8-11.17 allocator thunk and size
+    // class lookup.  Old and New 3DS place these objects at different
+    // addresses, so take them from the image being patched.
+    static const u8 expectedHeapThunk[] = { 0x10, 0xB5, 0x02, 0x49 };
+    static const u8 expectedHeapClassLookup[] = {
+        0x38, 0xB5, 0x01, 0x68, 0x04, 0x00, 0x80, 0x29,
+    };
+    u32 heapThunkOffset, heapLiteralOffset;
+    u32 heapClassLookupOffset, heapClassLiteralOffset;
+    u32 heapAddress = 0, heapClassesAddress = 0;
+    if(lazyRawSource &&
+       rawImgResolveRangeOffset(0x0802B0D8, process9MemAddr, size,
+                                sizeof(expectedHeapThunk), &heapThunkOffset) &&
+       rawImgResolveRangeOffset(0x0802B0E4, process9MemAddr, size, 4,
+                                &heapLiteralOffset) &&
+       rawImgResolveRangeOffset(0x08030998, process9MemAddr, size,
+                                sizeof(expectedHeapClassLookup),
+                                &heapClassLookupOffset) &&
+       rawImgResolveRangeOffset(0x08030A28, process9MemAddr, size, 4,
+                                &heapClassLiteralOffset) &&
+       memcmp(pos + heapThunkOffset, expectedHeapThunk,
+              sizeof(expectedHeapThunk)) == 0 &&
+       memcmp(pos + heapClassLookupOffset, expectedHeapClassLookup,
+              sizeof(expectedHeapClassLookup)) == 0)
+    {
+        memcpy(&heapAddress, pos + heapLiteralOffset, 4);
+        memcpy(&heapClassesAddress, pos + heapClassLiteralOffset, 4);
+        if((heapAddress & 3) != 0 || heapAddress < 0x08000000 ||
+           heapAddress >= 0x08200000 || (heapClassesAddress & 3) != 0 ||
+           heapClassesAddress < 0x08000000 || heapClassesAddress >= 0x08200000)
+            heapAddress = heapClassesAddress = 0;
+    }
+
+    if(lazyRawSource)
+    {
+        RawSourceApi api = {
+            .backend = (uintptr_t *)backendAddress,
+            .factoryVtable = (const void *)(command45HandlerAddress +
+                (u32)(rawImgRawFactoryVtable - rawImgDiagPatch)),
+            .allocate = (void *(*)(size_t))profile->allocatorVeneerAddress,
+            .open = (int32_t (*)(void *, void **, uint32_t, void **,
+                                 uint32_t, uint32_t, uint32_t))0x08078EA1,
+            .close = (void (*)(void *, void *))0x08079C01,
+            .pathRetain = (void (*)(void **, void **))0x08061BD1,
+            .pathRelease = (void (*)(void **))0x08061CC9,
+            .pathCreate = (void (*)(void **, const uint16_t *))0x08061CED,
+            .lock = (void (*)(uintptr_t *, uint32_t *))0x08061BE1,
+            .unlock = (void (*)(uintptr_t *))0x08061C07,
+            .heap = heapAddress == 0 ? NULL :
+                (const volatile uintptr_t *)heapAddress,
+            .heapClasses = heapClassesAddress == 0 ? NULL :
+                (const volatile uintptr_t *)heapClassesAddress,
+        };
+        rawSourceInitialize(&api);
+    }
     memcpy(pos + backendOffset, rawImgBackendPatch, rawImgBackendPatchSize);
     memcpy(pos + primaryOffset, rawImgDiagPatch, rawImgDiagPatchSize);
+    if(lazyRawSource)
+    {
+        memcpy(pos + primaryOffset, lazyCommandStub,
+               sizeof(lazyCommandStub));
+        memcpy(pos + primaryOffset +
+                   (u32)(rawImgOpenCaptureHook - rawImgDiagPatch),
+               lazyCaptureStub, sizeof(lazyCaptureStub));
+    }
+    if(hookNcchReturn)
+    {
+        memcpy(pos + primaryOffset + lazyNcchReturnStubDelta,
+               lazyNcchReturnStub, sizeof(lazyNcchReturnStub));
+        memcpy(pos + ncchReturnStoreOffset, ncchReturnHookCall,
+               sizeof(ncchReturnHookCall));
+    }
     memcpy(pos + openCaptureOffset, openHookCall, sizeof(openHookCall));
     memcpy(pos + installedStatePostInitOffset, installedStateHookCall,
            sizeof(installedStateHookCall));

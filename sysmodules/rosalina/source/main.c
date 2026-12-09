@@ -45,6 +45,7 @@
 
 #include "task_runner.h"
 #include "plugin.h"
+#include "raw_heap_monitor.h"
 
 bool isN3DS;
 
@@ -275,6 +276,8 @@ int main(void)
     MyThread *taskRunnerThread = taskRunnerCreateThread();
     MyThread *errDispThread = errDispCreateThread();
     bootdiagCreateThread();
+    if(MiscellaneousMenu_RawSourcesUseLazyBackend())
+        RawHeapMonitor_Start();
 
     if (R_FAILED(ServiceManager_Run(services, notifications, NULL)))
         svcBreak(USERBREAK_PANIC);

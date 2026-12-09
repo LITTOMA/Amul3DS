@@ -513,6 +513,7 @@ static PxiTraceRecord pxiTraceRecords[PXI_TRACE_RECORD_CAPACITY];
 #define RAWIMG_DIRECTORY_BATCH 8
 static IFile rawImgHeldFiles[RAWIMG_FILE_POOL_CAPACITY] = {0};
 static u32 rawImgHeldCount;
+static bool rawImgUsingLazySources;
 static u32 rawImgAutoPrepareStage;
 static u32 rawImgAutoPrepareIndex;
 static u32 rawImgAutoPrepareCaptured;
@@ -941,9 +942,14 @@ static bool MiscellaneousMenu_TryCia(IFile *file, const char *path, u64 fileSize
        !MiscellaneousMenu_AlignCiaSection(ticketOffset + ticketSize, &tmdOffset) ||
        tmdSize > fileSize - tmdOffset ||
        !MiscellaneousMenu_AlignCiaSection(tmdOffset + tmdSize, &contentOffset) ||
-       contentSize > fileSize - contentOffset)
+       contentOffset > fileSize)
         return false;
-    contentEnd = contentOffset + contentSize;
+    // Some CIA packers store a header content size larger than the contents
+    // actually present.  The TMD records are authoritative, and every present
+    // content is still bounded by the real file size below.
+    contentEnd = contentOffset +
+        (contentSize < fileSize - contentOffset ? contentSize :
+                                                  fileSize - contentOffset);
 
     if(!MiscellaneousMenu_ReadExact(file, tmdOffset, rawImgCiaSignatureBytes,
                                      sizeof(rawImgCiaSignatureBytes)))
@@ -1046,6 +1052,18 @@ static bool MiscellaneousMenu_TryCia(IFile *file, const char *path, u64 fileSize
     return found;
 }
 
+static u16 rawImgOpenPath[256];
+
+// FS treats every PATH_ASCII byte as one character, so a UTF-8 name such as a
+// Chinese ROM file name only resolves through PATH_UTF16.
+static FS_Path MiscellaneousMenu_MakeRawImagePath(const char *path)
+{
+    ssize_t units = utf8_to_utf16(rawImgOpenPath, (const u8 *)path,
+                                  sizeof(rawImgOpenPath) / sizeof(u16) - 1);
+    rawImgOpenPath[units > 0 ? units : 0] = 0;
+    return fsMakePath(PATH_UTF16, rawImgOpenPath);
+}
+
 static bool MiscellaneousMenu_TryRawImage(const char *path, RawImageMenuInfo *info)
 {
     IFile file = {0};
@@ -1053,8 +1071,8 @@ static bool MiscellaneousMenu_TryRawImage(const char *path, RawImageMenuInfo *in
     bool found = false;
 
     Result res = IFile_Open(
-        &file, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, path),
-        FS_OPEN_READ
+        &file, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""),
+        MiscellaneousMenu_MakeRawImagePath(path), FS_OPEN_READ
     );
     if(R_FAILED(res) || R_FAILED(IFile_GetSize(&file, &fileSize)) ||
        fileSize < sizeof(rawImgFileHeader) ||
@@ -1939,9 +1957,13 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
     u32 publishedCount = 0;
     u32 generation = 0;
     Result res = 0;
+    bool lazySources = false;
+    bool sourceStaging = false;
+    bool sourcesPublished = false;
 
-    // Process9 entries borrow these exact IFile objects until reboot.  A
-    // second menu invocation must never close or replace an active catalog.
+    // The lazy backend retains only path metadata; legacy Process9 profiles
+    // still borrow these exact IFile objects until reboot.  In both cases a
+    // second invocation must not replace the already published catalog.
     if(rawImgHeldCount != 0)
     {
         rawImgAutoPrepareCaptured = rawImgHeldCount;
@@ -1951,6 +1973,7 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
     }
 
     rawImgAutoPrepareCaptured = 0;
+    rawImgUsingLazySources = false;
     memset(rawImgAutoPrepareSnapshot, 0, sizeof(rawImgAutoPrepareSnapshot));
     MiscellaneousMenu_ClearRawSaveActiveMarker();
     MiscellaneousMenu_RecordRawImageAutoPrepare(1, 0xFFFFFFFF, 0, NULL);
@@ -1984,22 +2007,32 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
     if(R_FAILED(res))
         goto failure;
 
+    Result capability = PxiTraceClient_RawImageControl(
+        RAWIMG_ACTION_QUERY_CAPABILITIES, 0, 0, 0, 0, diagnostic
+    );
+    lazySources = (u32)capability == RAWIMG_CAPABILITY_LAZY_SOURCE;
+    rawImgUsingLazySources = lazySources;
+
     res = PxiTraceClient_BeginRawPrograms(&generation);
     MiscellaneousMenu_RecordRawImageAutoPrepare(4, detectedCount, res,
                                                  diagnostic);
     if(R_FAILED(res))
         goto failure;
 
-    res = PxiTraceClient_RawImageControl(RAWIMG_ACTION_CANCEL, 0, 0,
-                                         0, 0, diagnostic);
+    res = PxiTraceClient_RawImageControl(
+        lazySources ? RAWIMG_ACTION_BEGIN_SOURCES : RAWIMG_ACTION_CANCEL,
+        lazySources ? detectedCount : 0, 0, 0, 0, diagnostic
+    );
     if(R_FAILED(res))
         goto failure;
+    sourceStaging = lazySources;
 
     for(u32 i = 0; i < detectedCount; i++)
     {
         const RawImageMenuInfo *info = &rawImgDetectedInfo[i];
         Result entryRes = 0;
         u32 catalogIndex = 0;
+        bool sourceConfigured = false;
 
         // The compact Process9 RawFile performs 32-bit range translation.
         // FAT32 images normally satisfy this by construction; reject corrupt
@@ -2023,8 +2056,8 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
                                                          diagnostic);
             entryRes = IFile_Open(
                 &rawImgPendingFiles[successfulCount], ARCHIVE_SDMC,
-                fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, info->path),
-                FS_OPEN_READ
+                fsMakePath(PATH_EMPTY, ""),
+                MiscellaneousMenu_MakeRawImagePath(info->path), FS_OPEN_READ
             );
         }
         if(R_SUCCEEDED(entryRes))
@@ -2046,6 +2079,14 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
                 RAWIMG_ACTION_CONFIGURE, info->ncchOffset, info->ncchSize,
                 info->titleIdLow, info->titleIdHigh, diagnostic
             );
+            sourceConfigured = R_SUCCEEDED(entryRes);
+        }
+        if(lazySources && rawImgPendingFiles[successfulCount].handle != 0)
+        {
+            IFile_Close(&rawImgPendingFiles[successfulCount]);
+            // IFile_Close currently clears the handle, but make ownership
+            // transfer explicit so no later failure path can close it twice.
+            rawImgPendingFiles[successfulCount].handle = 0;
         }
         if(R_SUCCEEDED(entryRes))
         {
@@ -2064,8 +2105,11 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
         }
         else
         {
-            PxiTraceClient_RawImageControl(RAWIMG_ACTION_CANCEL, 0, 0,
-                                           0, 0, diagnostic);
+            PxiTraceClient_RawImageControl(
+                lazySources && sourceConfigured ?
+                    RAWIMG_ACTION_DROP_LAST_SOURCE : RAWIMG_ACTION_CANCEL,
+                0, 0, 0, 0, diagnostic
+            );
             if(rawImgPendingFiles[successfulCount].handle != 0)
                 IFile_Close(&rawImgPendingFiles[successfulCount]);
             MiscellaneousMenu_RecordRawImageAutoPrepare(
@@ -2087,6 +2131,16 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
     if(R_FAILED(res))
         goto failure;
 
+    if(lazySources)
+    {
+        res = PxiTraceClient_RawImageControl(
+            RAWIMG_ACTION_COMMIT_SOURCES, 0, 0, 0, 0, diagnostic
+        );
+        if(R_FAILED(res))
+            goto failure;
+        sourcesPublished = true;
+    }
+
     res = PxiTraceClient_CommitRawPrograms(&publishedCount, &generation);
     if(R_SUCCEEDED(res) && publishedCount != successfulCount)
         res = (Result)-1;
@@ -2097,8 +2151,11 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
 
     for(u32 i = 0; i < successfulCount; i++)
     {
-        rawImgHeldFiles[i] = rawImgPendingFiles[i];
-        rawImgPendingFiles[i].handle = 0;
+        if(!lazySources)
+        {
+            rawImgHeldFiles[i] = rawImgPendingFiles[i];
+            rawImgPendingFiles[i].handle = 0;
+        }
     }
     rawImgHeldCount = successfulCount;
     return true;
@@ -2110,8 +2167,11 @@ failure:
         u32 failedSnapshot[RAWIMG_DIAGNOSTIC_WORDS];
         memcpy(failedSnapshot, rawImgAutoPrepareSnapshot,
                sizeof(failedSnapshot));
-        PxiTraceClient_RawImageControl(RAWIMG_ACTION_CANCEL, 0, 0,
-                                       0, 0, diagnostic);
+        PxiTraceClient_RawImageControl(
+            lazySources && sourceStaging && !sourcesPublished ?
+                RAWIMG_ACTION_ABORT_SOURCES : RAWIMG_ACTION_CANCEL,
+            0, 0, 0, 0, diagnostic
+        );
         // Hide every staged record.  Dynamic Process9 entries remain
         // unreachable and are reclaimed by reboot together with Process9.
         PxiTraceClient_BeginRawPrograms(NULL);
@@ -2126,8 +2186,14 @@ failure:
         MiscellaneousMenu_RecordRawImageAutoPrepare(
             failedStage, failedIndex, res, failedSnapshot
         );
+        rawImgUsingLazySources = false;
     }
     return false;
+}
+
+bool MiscellaneousMenu_RawSourcesUseLazyBackend(void)
+{
+    return rawImgUsingLazySources;
 }
 
 void MiscellaneousMenu_ArmRawImageTest(void)
@@ -2304,6 +2370,12 @@ Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped)
     u32 rawImageDiagnostic[RAWIMG_DIAGNOSTIC_WORDS] = {0};
     Result rawImageDiagnosticRes =
         PxiTraceClient_GetRawImageDiagnostic(rawImageDiagnostic);
+    u32 sourceStats[RAWIMG_SOURCE_STAT_COUNT] = {0};
+    if(rawImgUsingLazySources)
+        for(u32 i = 0; i < RAWIMG_SOURCE_STAT_COUNT; i++)
+            sourceStats[i] = (u32)PxiTraceClient_RawImageControl(
+                RAWIMG_ACTION_QUERY_SOURCE_STATS, i, 0, 0, 0, NULL
+            );
 
     FS_Archive archive = 0;
     res = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""));
@@ -2331,15 +2403,17 @@ Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped)
         line,
             "Luma3DS raw NCCH content provider VTE69-cia-main-update (format v%lu)\n"
             "home_am=virtual-title-injection-enabled media_identity=official-sd\n"
-        "focus=multi-ROM TitleID catalog; content=ROM save=directory-redirection\n"
+        "focus=multi-ROM TitleID catalog; content=ROM save=directory-redirection source_lifecycle=%s\n"
         "autoprep_stage=%lu name=%s index=%lu result=%08lx captured=%lu target=%lu snapshot_magic=%08lx snapshot_flags=%08lx snapshot_outer=%08lx\n"
         "rawimg_diag_result=%08lx magic=%08lx flags=%08lx active_outer=%08lx last_result=%08lx ncch_size=%08lx installed_metadata_bypass=raw-content-size-check pool_capacity=%u\n"
+        "source_stats cached_reads=%lu transient_reads=%lu opens=%lu closes=%lu evictions=%lu currently_open=%lu peak_open=%lu ncch_released=%lu\n"
         "cia_outer_titlekey_aes_cbc_unsupported=1 encrypted_cia_seen=%u\n"
         "cia_policy=00040000-index0-executable-cxi non_application_cia_seen=%u invalid_main_cxi_seen=%u\n"
         "variants=%lu duplicate_titleids=%lu scan_truncated=%u config=%s\n"
         "records=%lu total=%lu dropped=%lu\n"
         "format: seq tick direction service command header words\n\n",
         (u32)PXI_TRACE_VERSION,
+        rawImgUsingLazySources ? "bounded-lru-cache" : "reboot-pinned",
         rawImgAutoPrepareStage,
         MiscellaneousMenu_GetRawImageAutoPrepareStageName(rawImgAutoPrepareStage),
         rawImgAutoPrepareIndex, (u32)rawImgAutoPrepareResult,
@@ -2352,7 +2426,10 @@ Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped)
         rawImageDiagnostic[RAWIMG_DIAG_OUTER],
         rawImageDiagnostic[RAWIMG_DIAG_LAST_RESULT],
         rawImageDiagnostic[RAWIMG_DIAG_NCCH_SIZE],
-        RAWIMG_FILE_POOL_CAPACITY, rawImgSawUnsupportedCiaEncryption ? 1 : 0,
+        RAWIMG_FILE_POOL_CAPACITY,
+        sourceStats[0], sourceStats[1], sourceStats[2], sourceStats[3],
+        sourceStats[4], sourceStats[5], sourceStats[6], sourceStats[7],
+        rawImgSawUnsupportedCiaEncryption ? 1 : 0,
         rawImgSawNonApplicationCia ? 1 : 0,
         rawImgSawCiaWithoutExecutableMain ? 1 : 0,
         rawImgVariantCount, MiscellaneousMenu_CountRawVariantGroups(),

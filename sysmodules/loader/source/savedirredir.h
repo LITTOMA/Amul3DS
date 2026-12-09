@@ -27,6 +27,7 @@ extern u32 savedirRedirPatchSubstitutedDeleteDirectory;
 extern u32 savedirRedirPatchHookDeleteDirectory;
 extern u32 savedirRedirPatchMountOriginal;
 extern u32 savedirRedirPatchInitializedAddress;
+extern u32 savedirRedirPatchInitialState;
 extern char savedirRedirPatchCustomPath[];
 extern char savedirRedirPatchArchivePath[];
 extern char savedirRedirPatchArchiveTitleId[];

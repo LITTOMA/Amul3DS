@@ -287,3 +287,87 @@ Therefore a direct path that creates a factory on the stack, calls
 must not assume that archive close will call the backing IFile's `vtable+4`.
 The raw source/factory must have an explicit persistent ownership and Release
 edge.
+
+## Open-file limit
+
+`0x080797A0` registers a new backing file in the first free slot of the
+36-entry table and returns `0xD860465A` when every slot is used;
+`OpenSdFile` propagates that error.  The table is per SD filesystem context,
+so it is shared by every SD user in the system (title databases, extdata,
+saves, sysmodules and HOME Menu).  The original reboot-pinned design kept one
+distinct ROM file open per catalog entry until reboot, so each additional
+`/games` image permanently removed one slot that the rest of the system needs.
+
+## Process9 heap limit and the NCCH factory cache
+
+The general Process9 heap is initialised at `0x080858BC` with base
+`0x0809E620` and size `0x157A0` (about 86 KiB) on Old 3DS; `0x0802B0CC` and
+the NCCH allocator `0x0805FAF4` both use it.  Worker thread stacks are also
+carved from it.  A device crash dump showed the failure mode once it is
+exhausted: `0x08066768` receives NULL for a 0x3C-byte allocation and
+`0x0803ADE4` dereferences it.
+
+The heap object (`0x080D07E0` Old, `0x080E8860` New) is a two-ended bump
+region: `+0x0C` low cursor, `+0x10` high cursor, `+0x14` base, `+0x18` end.
+`0x0803AAB6` first pops a block from the free list of the request's size
+class (`0x08030998`: 8-byte classes up to 0x80, 32-byte classes up to 0x400,
+then a 32-entry table of exact larger sizes at table `+0xB0`; the 33rd
+distinct large size panics).  Only when that list is empty does it bump a
+cursor.  `0x0803A67C` pushes freed blocks back onto their class list; memory
+never returns to the bump region and cannot serve another size class.  Every
+class therefore permanently keeps its historical peak of live blocks.
+`RAW_SOURCE_QUERY_STATS` exposes the remaining bump bytes and the bytes held
+by free lists, and `RAW_SOURCE_QUERY_HEAP_CLASS` the per-class free counts;
+Rosalina logs both to `/luma/logs/p9heap.log`.
+
+`NcchFactoryOpenOrGet` (`0x0806E068`) takes a parsed 0x1A0-byte NCCH from the
+factory's one-slot cache at `factory+0x0C`, and InstalledTitleState returns
+it through the vtable method `0x0806C588`, which stores it back with
+`mov r0, sp; str r5, [r4, #12]` at `0x0806C59E` under the factory lock.
+Official factories are destroyed with their title state (`0x08057134`
+releases the cached NCCH), but raw factories are permanent, so every title
+HOME Menu touched kept one parsed NCCH in the heap until reboot.  The lazy
+profile replaces that store with a call into `rawSourceReturnNcch`, which
+keeps the official store for official factories and, for raw factories,
+performs the same release/delete sequence as `0x0806E044` instead.  The
+patched bytes are identical in every 11.8--11.17 Old/New Process9 image and
+are verified before patching.
+
+## Implemented lifecycle: bounded LRU source cache
+
+The implementation deliberately does not clone a captured outer file object.
+For the verified 11.8--11.17 Process9 profile it:
+
+1. captures the mount-lifetime filesystem context and the official shared
+   path object while the ARM11 temporary open is still alive, after which
+   Rosalina closes its ARM11 file;
+2. copies only the path's UTF-16 text (path object `+4` buffer, `+8` length)
+   and releases the path object immediately: each one is a 0x400-byte heap
+   block, so retaining one per ROM consumed about 1 KiB of the ~86 KiB heap
+   per catalog title and exhausted it during boot with 29 titles;
+3. stores the path copy, open arguments, TitleID, NCCH range and static
+   factory/view metadata in a catalog sized by Rosalina's BEGIN count;
+4. opens a ROM with the official `OpenSdFile` on its first Read, building a
+   temporary path object with `0x08061CEC` and releasing it right after the
+   open, and keeps that outer object in a cache of at most
+   `RAW_SOURCE_MAX_OPEN` (2) files;
+5. when the cache is full, closes the least recently used file that has no
+   Read in flight through `0x08079C01(context, outer)`, including its
+   filesystem-table reference;
+6. if every cached file is busy, serves the Read through a temporary file that
+   is closed immediately afterwards.
+
+A running game is the most recently used source and therefore keeps its ROM
+open for its whole lifetime, including while suspended under HOME; HOME
+browsing can at most cause one reopen.  No ARM11 process participates in the
+lifecycle.
+
+The catalog lock is held only for bookkeeping and for the official open/close
+calls, which also keeps at most one temporary path object alive at a time; it
+is never held across the SD Read itself.  The capture hook runs inside every SD open in
+Process9, so it returns without taking the lock unless boot preparation has
+armed it.  Arming is rejected after publication, which also guarantees that
+the cache's own opens are never captured.
+
+Older profiles continue to use the reboot-pinned fallback until their exact
+OpenSdFile, close, path-retain and lock ABIs are independently verified.

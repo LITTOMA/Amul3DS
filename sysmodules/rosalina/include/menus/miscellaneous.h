@@ -40,6 +40,7 @@ void MiscellaneousMenu_UpdateTimeDateNtp(void);
 void MiscellaneousMenu_NullifyUserTimeOffset(void);
 void MiscellaneousMenu_DumpDspFirm(void);
 bool MiscellaneousMenu_AutoPrepareRawImageBridge(void);
+bool MiscellaneousMenu_RawSourcesUseLazyBackend(void);
 void MiscellaneousMenu_ArmRawImageTest(void);
 void MiscellaneousMenu_ClearPxiTrace(void);
 void MiscellaneousMenu_DumpPxiTrace(void);

@@ -268,32 +268,24 @@ static u32 findTextPayloadSpace(u8 *code, u32 textSize, u32 payloadSize)
     return 0xFFFFFFFF;
 }
 
-static bool findWritableDataWord(u8 *code, u32 codeSize, u32 textSize,
-                                 u32 roSize, u32 dataSize, u32 dataAddress,
-                                 u32 *stateOffset, u32 *stateAddress)
+static bool findWritableBssPaddingWord(u32 dataSize, u32 bssSize,
+                                       u32 dataAddress, u32 *stateAddress)
 {
-    u32 roundedTextSize = (textSize + 4095) & 0xFFFFF000;
-    u32 roundedRoSize = (roSize + 4095) & 0xFFFFF000;
-    u32 roundedDataSize = (dataSize + 4095) & 0xFFFFF000;
-    u32 dataStart = roundedTextSize + roundedRoSize;
-    u32 firstOffset = dataStart + ((dataSize + 3) & ~3);
-    u32 endOffset = dataStart + roundedDataSize;
+    // BSS begins immediately after the initialized data bytes, including in
+    // the same RW page.  The old implementation incorrectly treated that
+    // boundary as unused data-page padding and corrupted the first BSS word.
+    // Use only alignment slack after both data and BSS, which the codeset maps
+    // but the title cannot own as an initialized or zero-filled object.
+    u64 usedSize = (u64)dataSize + bssSize;
+    u64 firstOffset = (usedSize + 3) & ~3ULL;
+    u64 mappedSize = (usedSize + 4095) & ~4095ULL;
 
-    if(firstOffset > endOffset || endOffset > codeSize ||
-       endOffset - firstOffset < 4)
+    if(firstOffset + 4 > mappedSize ||
+       (u64)dataAddress + firstOffset > 0xFFFFFFFFULL)
         return false;
 
-    for(u32 offset = firstOffset; offset <= endOffset - 4; offset += 4)
-    {
-        if(*(u32 *)(code + offset) == 0)
-        {
-            *stateOffset = offset;
-            *stateAddress = dataAddress + (offset - dataStart);
-            return true;
-        }
-    }
-
-    return false;
+    *stateAddress = dataAddress + (u32)firstOffset;
+    return true;
 }
 
 static u32 findGetThisSaveDataSecureValue(u8 *code, u32 size)
@@ -1040,10 +1032,54 @@ static u32 findSaveMountCallInstruction(u8 *code, u32 textSize,
     return 0xFFFFFFFF;
 }
 
-static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 codeSize,
-                                  u32 textSize,
-                                  u32 roSize, u32 dataSize, u32 dataAddress,
-                                  u32 chainedOpenFile)
+enum
+{
+    RAW_SAVE_PATCH_APPLIED = 0,
+    RAW_SAVE_PATCH_NO_SDK_SYMBOLS,
+    RAW_SAVE_PATCH_NO_MOUNT_CALL,
+    RAW_SAVE_PATCH_NO_PAYLOAD_SPACE,
+    RAW_SAVE_PATCH_LAYEREDFS_CHAIN,
+};
+
+static void logRawSavePatchFailure(u64 progId, u32 stage)
+{
+    static const char *const reasons[] = {
+        "applied", "sdk-save-functions-not-found", "save-mount-call-not-found",
+        "no-text-padding-for-payload", "layeredfs-entry-not-a-branch",
+    };
+    char line[96];
+    char titleId[] = "0000000000000000";
+    progIdToStr(titleId + sizeof(titleId) - 2, progId);
+    u32 length = 0;
+    for(const char *p = titleId; *p != 0; p++) line[length++] = *p;
+    for(const char *p = " raw-save-redirect-skipped reason="; *p != 0; p++)
+        line[length++] = *p;
+    const char *reason = stage < sizeof(reasons) / sizeof(reasons[0]) ?
+                         reasons[stage] : "unknown";
+    for(const char *p = reason; *p != 0 && length < sizeof(line) - 1; p++)
+        line[length++] = *p;
+    line[length++] = '\n';
+
+    IFile file;
+    u64 size = 0, written = 0;
+    if(R_FAILED(fileOpen(&file, ARCHIVE_SDMC,
+                         "/luma/logs/romlauncher-loader.log",
+                         FS_OPEN_CREATE | FS_OPEN_WRITE)))
+        return;
+    if(R_SUCCEEDED(IFile_GetSize(&file, &size)))
+    {
+        file.pos = size;
+        IFile_Write(&file, &written, line, length, FS_WRITE_FLUSH);
+    }
+    IFile_Close(&file);
+}
+
+// Returns RAW_SAVE_PATCH_APPLIED, or the stage that failed before any title
+// code was modified.
+static u32 patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
+                                 u32 dataSize, u32 bssSize,
+                                 u32 dataAddress,
+                                 u32 chainedOpenFile)
 {
     char romId[17];
     bool saveInitialized;
@@ -1051,7 +1087,8 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 codeSize,
     // Rosalina publishes the current boot's exact TID/RomId pairs.  Matching
     // both identities prevents another variant of the same title from using
     // this directory-backed save patch accidentally.
-    if(!rawSaveDirectoryIsActive(progId, romId, &saveInitialized)) return true;
+    if(!rawSaveDirectoryIsActive(progId, romId, &saveInitialized))
+        return RAW_SAVE_PATCH_APPLIED;
 
     u32 fsMountArchive,
         fsTryOpenFile,
@@ -1066,7 +1103,7 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 codeSize,
                           &fsTryDeleteFile, &fsTryCreateDirectory,
                           &fsTryDeleteDirectory, &fsCommitSaveData,
                           chainedOpenFile))
-        return false;
+        return RAW_SAVE_PATCH_NO_SDK_SYMBOLS;
 
     u32 saveMountCall = findSaveMountCallInstruction(code, textSize,
                                                      fsMountArchive);
@@ -1076,15 +1113,14 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 codeSize,
         findGetThisSaveDataSecureValue(code, textSize);
     u32 fsSetThisSaveDataSecureValue =
         findSetThisSaveDataSecureValue(code, textSize);
-    u32 stateOffset,
-        stateAddress;
+    u32 stateAddress;
     u32 payloadOffset = findTextPayloadSpace(code, textSize,
                                              savedirRedirPatchSize);
     bool useFullBackend = fsFormatSaveData != 0xFFFFFFFF &&
                           payloadOffset != 0xFFFFFFFF &&
-                          findWritableDataWord(code, codeSize, textSize,
-                                               roSize, dataSize, dataAddress,
-                                               &stateOffset, &stateAddress);
+                          findWritableBssPaddingWord(dataSize, bssSize,
+                                                     dataAddress,
+                                                     &stateAddress);
 
     // The full backend includes recursive SaveData deletion and recreation.
     // Some older titles have less executable padding than that backend needs.
@@ -1095,8 +1131,10 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 codeSize,
         payloadOffset = findTextPayloadSpace(code, textSize,
                                              savedirRedirCompactPatchSize);
 
-    if(saveMountCall == 0xFFFFFFFF || payloadOffset == 0xFFFFFFFF)
-        return false;
+    if(saveMountCall == 0xFFFFFFFF)
+        return RAW_SAVE_PATCH_NO_MOUNT_CALL;
+    if(payloadOffset == 0xFFFFFFFF)
+        return RAW_SAVE_PATCH_NO_PAYLOAD_SPACE;
 
     const u8 *payload = useFullBackend ? savedirRedirPatch :
                                          savedirRedirCompactPatch;
@@ -1169,7 +1207,8 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 codeSize,
         // LayeredFS already owns the entry.  Re-encode its position-relative
         // branch at our substituted-instruction slot, producing the chain:
         // SaveDir -> LayeredFS -> original SDK function.
-        if((fileInstruction & 0xFF000000) != 0xEA000000) return false;
+        if((fileInstruction & 0xFF000000) != 0xEA000000)
+            return RAW_SAVE_PATCH_LAYEREDFS_CHAIN;
         s32 branchOffset = ((s32)(fileInstruction << 8)) >> 6;
         u32 layeredFsEntry = (u32)((s32)(fsTryOpenFile + 8) +
                                    branchOffset);
@@ -1203,7 +1242,7 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 codeSize,
         savedirRedirPatchMountOriginal =
             MAKE_BRANCH(payloadOffset + mountOriginalOffset, fsMountArchive);
         savedirRedirPatchInitializedAddress = stateAddress;
-        *(u32 *)(code + stateOffset) = saveInitialized ? 1 : 0;
+        savedirRedirPatchInitialState = saveInitialized ? 1 : 2;
     }
     memcpy(titleId, "0000000000000000", 16);
     progIdToStr(titleId + 15, progId);
@@ -1289,7 +1328,7 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 codeSize,
         *(u32 *)(code + saveMountCall - 8) = 0xE3A01009;
     }
 
-    return true;
+    return RAW_SAVE_PATCH_APPLIED;
 }
 
 static inline bool patchLayeredFs(u64 progId, u8 *code, u32 size,
@@ -1385,7 +1424,7 @@ static inline bool patchLayeredFs(u64 progId, u8 *code, u32 size,
     return true;
 }
 
-void patchCode(u64 progId, u16 progVer, u8 *code, u32 size, u32 textSize, u32 roSize, u32 dataSize, u32 roAddress, u32 dataAddress)
+void patchCode(u64 progId, u16 progVer, u8 *code, u32 size, u32 textSize, u32 roSize, u32 dataSize, u32 bssSize, u32 roAddress, u32 dataAddress)
 {
     bool isHomeMenu = progId == 0x0004003000008F02LL || //USA HOME Menu
                       progId == 0x0004003000008202LL || //JPN HOME Menu
@@ -1758,10 +1797,16 @@ void patchCode(u64 progId, u16 progVer, u8 *code, u32 size, u32 textSize, u32 ro
         }
     }
 
-    if(isApp && !patchRawSaveDirectory(progId, code, size, textSize, roSize,
-                                       dataSize, dataAddress,
-                                       layeredFsOpenFile))
-        goto error;
+    if(isApp)
+    {
+        // A title whose SDK layout the redirect cannot recognise still boots
+        // with its official save path instead of taking the system down.
+        u32 saveStage = patchRawSaveDirectory(progId, code, textSize, dataSize,
+                                              bssSize, dataAddress,
+                                              layeredFsOpenFile);
+        if(saveStage != RAW_SAVE_PATCH_APPLIED)
+            logRawSavePatchFailure(progId, saveStage);
+    }
 
     nextGamePatchDisabled = false;
     return;

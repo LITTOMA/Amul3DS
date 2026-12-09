@@ -12,6 +12,17 @@
 #define RAWIMG_ACTION_CONFIGURE       2
 #define RAWIMG_ACTION_STORE_SAVE      3
 #define RAWIMG_ACTION_CANCEL          4
+#define RAWIMG_ACTION_QUERY_CAPABILITIES 5
+#define RAWIMG_ACTION_BEGIN_SOURCES   6
+#define RAWIMG_ACTION_COMMIT_SOURCES  7
+#define RAWIMG_ACTION_ABORT_SOURCES   8
+#define RAWIMG_ACTION_DROP_LAST_SOURCE 9
+#define RAWIMG_ACTION_QUERY_SOURCE_STATS 12
+#define RAWIMG_ACTION_QUERY_HEAP_CLASS 13
+
+#define RAWIMG_CAPABILITY_LAZY_SOURCE 0x524C0001U
+#define RAWIMG_SOURCE_STAT_COUNT      11
+#define RAWIMG_HEAP_CLASS_COUNT       76
 
 #define RAWIMG_DIAG_FLAGS             1
 #define RAWIMG_DIAG_OUTER             2
@@ -24,6 +35,9 @@ Result PxiTraceClient_RawImageControl(u32 action, u64 ncchOffset, u64 ncchSize,
                                       u32 titleIdLow, u32 titleIdHigh,
                                       u32 snapshot[RAWIMG_DIAGNOSTIC_WORDS]);
 Result PxiTraceClient_GetRawImageDiagnostic(u32 snapshot[RAWIMG_DIAGNOSTIC_WORDS]);
+// Sends `count` raw-image requests over one pxi:dev session, one argument each.
+Result PxiTraceClient_RawImageQueries(u32 action, const u32 *arguments,
+                                      u32 *results, u32 count);
 Result PxiTraceClient_BeginRawPrograms(u32 *generation);
 Result PxiTraceClient_AddRawProgram(RawProgramRecord *record, u32 *index);
 Result PxiTraceClient_CommitRawPrograms(u32 *count, u32 *generation);

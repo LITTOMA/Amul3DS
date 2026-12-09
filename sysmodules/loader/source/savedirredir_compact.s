@@ -110,69 +110,65 @@ compactCompareMount:
     subs    r2, r2, #1
     bne     compactCompareMount
 
-    sub     sp, sp, #0x400
-    mov     r0, sp
-    add     r3, sp, #0x3fc
+    @ r0 now points just past "data:".  Reserve only the stack the rewritten
+    @ path needs: some titles call FS from threads with small heap-allocated
+    @ stacks, and an overflow there corrupts the heap object right below.
+    mov     r6, r0
+    mov     r2, #0
+compactMeasureSuffix:
+    ldrh    r3, [r6], #2
+    add     r2, r2, #1
+    cmp     r3, #0
+    beq     compactMeasured
+    cmp     r2, #0x100
+    blo     compactMeasureSuffix
+    b       compactCallOriginal
+compactMeasured:
+    @ Bytes for prefix + separator + suffix with terminator, 8-byte aligned.
+    add     r2, r2, #(compactPrefixEnd - savedirRedirCompactPatchCustomPath + 1 + 3)
+    bic     r2, r2, #3
+    mov     r7, r2, lsl #1
+    sub     sp, sp, r7
+    mov     r3, sp
     adr     r1, savedirRedirCompactPatchCustomPath
 
 compactCopyPrefix:
     ldrb    r2, [r1], #1
     cmp     r2, #0
     beq     compactAppendSuffix
-    cmp     r0, r3
-    bhs     compactPathTooLong
-    strh    r2, [r0], #2
+    strh    r2, [r3], #2
     b       compactCopyPrefix
 
 compactAppendSuffix:
-    add     r1, sp, #0x400
-    ldr     r1, [r1, r5]
-compactFindColon:
-    ldrh    r2, [r1], #2
-    cmp     r2, #0x3a
-    bne     compactFindColon
-
-    ldrh    r2, [r1]
-    cmp     r2, #0
-    beq     compactTerminatePath
+    ldrh    r2, [r0]
     cmp     r2, #0x2f
-    beq     compactCopySuffix
-    cmp     r0, r3
-    bhs     compactPathTooLong
-    mov     r2, #0x2f
-    strh    r2, [r0], #2
+    cmpne   r2, #0
+    movne   r2, #0x2f
+    strneh  r2, [r3], #2
 
 compactCopySuffix:
-    cmp     r0, r3
-    bhs     compactPathTooLong
-    ldrh    r2, [r1], #2
-    strh    r2, [r0], #2
+    ldrh    r2, [r0], #2
+    strh    r2, [r3], #2
     cmp     r2, #0
     bne     compactCopySuffix
-    b       compactInvokeOriginal
-
-compactTerminatePath:
-    mov     r2, #0
-    strh    r2, [r0]
 
 compactInvokeOriginal:
+    @ r7 is callee-saved, so it still holds the scratch size afterwards.
+    add     r4, sp, r7
     cmp     r5, #0
     moveq   r0, sp
-    ldreq   r1, [sp, #0x404]
-    ldrne   r0, [sp, #0x400]
+    ldreq   r1, [r4, #4]
+    ldrne   r0, [r4, #0]
     movne   r1, sp
-    ldr     r2, [sp, #0x408]
-    ldr     r3, [sp, #0x40c]
-    ldr     r12, [sp, #0x430]
+    ldr     r2, [r4, #8]
+    ldr     r3, [r4, #12]
+    ldr     r12, [r4, #48]
     blx     r12
 
-    str     r0, [sp, #0x400]
-    add     sp, sp, #0x400
+    add     sp, sp, r7
+    str     r0, [sp]
     ldmfd   sp!, {r0-r12, lr}
     bx      lr
-
-compactPathTooLong:
-    add     sp, sp, #0x400
 
 compactCallOriginal:
     ldmfd   sp!, {r0-r12, lr}
@@ -192,7 +188,9 @@ savedirRedirCompactPatchTitleId:
     .ascii  "0000000000000000/"
 .global savedirRedirCompactPatchRomId
 savedirRedirCompactPatchRomId:
-    .ascii  "0000000000000000\0"
+    .ascii  "0000000000000000"
+compactPrefixEnd:
+    .byte   0
 
 .balign 4
 _savedirRedirCompactPatchEnd:

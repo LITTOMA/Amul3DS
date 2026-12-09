@@ -124,6 +124,32 @@ Result PxiTraceClient_RawImageControl(u32 action, u64 ncchOffset, u64 ncchSize,
     return res;
 }
 
+Result PxiTraceClient_RawImageQueries(u32 action, const u32 *arguments,
+                                      u32 *results, u32 count)
+{
+    Handle handle = 0;
+    Result res = srvGetServiceHandle(&handle, "pxi:dev");
+    if(R_FAILED(res))
+        return res;
+
+    u32 *cmdbuf = getThreadCommandBuffer();
+    for(u32 i = 0; i < count && R_SUCCEEDED(res); i++)
+    {
+        cmdbuf[0] = IPC_MakeHeader(PXI_TRACE_CMD_RAWIMG_DIAG, 7, 0);
+        cmdbuf[1] = action;
+        cmdbuf[2] = arguments[i];
+        cmdbuf[3] = cmdbuf[4] = cmdbuf[5] = cmdbuf[6] = cmdbuf[7] = 0;
+        res = svcSendSyncRequest(handle);
+        if(R_SUCCEEDED(res) && cmdbuf[0] != IPC_MakeHeader(0x45, 1, 0))
+            res = (Result)-1;
+        if(R_SUCCEEDED(res))
+            results[i] = cmdbuf[1];
+    }
+
+    svcCloseHandle(handle);
+    return res;
+}
+
 Result PxiTraceClient_GetRawImageDiagnostic(u32 snapshot[RAWIMG_DIAGNOSTIC_WORDS])
 {
     Result res = PxiTraceClient_RawImageControl(RAWIMG_ACTION_STATUS, 0, 0,

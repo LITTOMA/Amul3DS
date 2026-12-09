@@ -73,7 +73,14 @@ savedirRedirPatchMount:
     ldr     r12, [r12]
     ldr     r2, [r12]
     cmp     r2, #0
-    bne     savedirMountInitialized
+    bne     savedirMountStateReady
+    adr     r2, savedirRedirPatchInitialState
+    ldr     r2, [r2]
+    str     r2, [r12]
+
+savedirMountStateReady:
+    cmp     r2, #1
+    beq     savedirMountInitialized
     adr     r0, savedirNotFormatted
     ldr     r0, [r0]
     bx      lr
@@ -224,7 +231,7 @@ savedirDeleteSaveClose:
     @ The empty directory is now an unformatted replacement container.
     adr     r0, savedirRedirPatchInitializedAddress
     ldr     r0, [r0]
-    mov     r1, #0
+    mov     r1, #2
     str     r1, [r0]
     mov     r0, #0
 
@@ -258,6 +265,10 @@ savedirEmptyArchivePath:
 .global savedirRedirPatchInitializedAddress
 savedirRedirPatchInitializedAddress:
     .word   0xdead100d
+
+.global savedirRedirPatchInitialState
+savedirRedirPatchInitialState:
+    .word   0xdead100e
 
 savedirOpenFile:
     adr     r12, savedirRedirPatchSubstitutedFile
@@ -307,11 +318,26 @@ savedirCompareMount:
     subs    r2, r2, #1
     bne     savedirCompareMount
 
-    @ The SDK paths used here are bounded to 0x200 bytes.  A 0x400-byte
-    @ UTF-16 scratch path leaves room for the per-title prefix as well.
-    sub     sp, sp, #0x400
-    mov     r0, sp
-    add     r3, sp, #0x3fc
+    @ r0 now points just past "data:".  Reserve only the stack the rewritten
+    @ path needs: some titles call FS from threads with small heap-allocated
+    @ stacks, and an overflow there corrupts the heap object right below.
+    mov     r6, r0
+    mov     r2, #0
+savedirMeasureSuffix:
+    ldrh    r3, [r6], #2
+    add     r2, r2, #1
+    cmp     r3, #0
+    beq     savedirMeasured
+    cmp     r2, #0x100
+    blo     savedirMeasureSuffix
+    b       savedirCallOriginal
+savedirMeasured:
+    @ Bytes for prefix + separator + suffix with terminator, 8-byte aligned.
+    add     r2, r2, #(savedirRedirPatchPrefixEnd - savedirRedirPatchCustomPath + 1 + 3)
+    bic     r2, r2, #3
+    mov     r7, r2, lsl #1
+    sub     sp, sp, r7
+    mov     r3, sp
     adr     r1, savedirRedirPatchCustomPath
 
     @ Convert the fixed ASCII prefix to UTF-16, excluding its terminator.
@@ -319,65 +345,43 @@ savedirCopyPrefix:
     ldrb    r2, [r1], #1
     cmp     r2, #0
     beq     savedirAppendSuffix
-    cmp     r0, r3
-    bhs     savedirPathTooLong
-    strh    r2, [r0], #2
+    strh    r2, [r3], #2
     b       savedirCopyPrefix
 
 savedirAppendSuffix:
-    @ Recover the original UTF-16 path and advance past its mount colon.
-    add     r1, sp, #0x400
-    ldr     r1, [r1, r5]
-savedirFindColon:
-    ldrh    r2, [r1], #2
-    cmp     r2, #0x3a
-    bne     savedirFindColon
-
-    @ Keep a single separator between the title directory and a relative
-    @ suffix.  An existing leading slash is copied by the loop below.
-    ldrh    r2, [r1]
-    cmp     r2, #0
-    beq     savedirTerminatePath
+    @ Keep a single separator between the title directory and a non-empty
+    @ relative suffix; an existing leading slash is copied by the loop.
+    ldrh    r2, [r0]
     cmp     r2, #0x2f
-    beq     savedirCopySuffix
-    cmp     r0, r3
-    bhs     savedirPathTooLong
-    mov     r2, #0x2f
-    strh    r2, [r0], #2
+    cmpne   r2, #0
+    movne   r2, #0x2f
+    strneh  r2, [r3], #2
 
 savedirCopySuffix:
-    cmp     r0, r3
-    bhs     savedirPathTooLong
-    ldrh    r2, [r1], #2
-    strh    r2, [r0], #2
+    ldrh    r2, [r0], #2
+    strh    r2, [r3], #2
     cmp     r2, #0
     bne     savedirCopySuffix
-    b       savedirInvokeOriginal
-
-savedirTerminatePath:
-    mov     r2, #0
-    strh    r2, [r0]
 
 savedirInvokeOriginal:
     @ Invoke the complete original SDK function with only the path replaced.
+    @ r7 is callee-saved, so it still holds the scratch size afterwards.
+    add     r4, sp, r7
     cmp     r5, #0
     moveq   r0, sp
-    ldreq   r1, [sp, #0x404]
-    ldrne   r0, [sp, #0x400]
+    ldreq   r1, [r4, #4]
+    ldrne   r0, [r4, #0]
     movne   r1, sp
-    ldr     r2, [sp, #0x408]
-    ldr     r3, [sp, #0x40c]
-    ldr     r12, [sp, #0x430]
+    ldr     r2, [r4, #8]
+    ldr     r3, [r4, #12]
+    ldr     r12, [r4, #48]
     blx     r12
 
     @ Preserve the original function's result while restoring caller state.
-    str     r0, [sp, #0x400]
-    add     sp, sp, #0x400
+    add     sp, sp, r7
+    str     r0, [sp]
     ldmfd   sp!, {r0-r12, lr}
     bx      lr
-
-savedirPathTooLong:
-    add     sp, sp, #0x400
 
 savedirCallOriginal:
     @ No matching path (or no safe scratch capacity): execute the untouched
@@ -400,7 +404,9 @@ savedirRedirPatchTitleId:
     .ascii  "0000000000000000/"
 .global savedirRedirPatchRomId
 savedirRedirPatchRomId:
-    .ascii  "0000000000000000\0"
+    .ascii  "0000000000000000"
+savedirRedirPatchPrefixEnd:
+    .byte   0
 
 .balign 4
 _savedirRedirPatchEnd:

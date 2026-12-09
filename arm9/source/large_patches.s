@@ -487,8 +487,9 @@ rawImgRawFactoryOpenFailed:
 .global rawImgRawFactoryRelease
 .thumb_func
 rawImgRawFactoryRelease:
-    @ RawFile is static and the ARM11-held ROM handle pins its real SD object
-    @ until reboot.  Releasing this borrowed view is therefore a no-op.
+    @ RawFile is catalog-owned static metadata.  The lazy backend keeps its
+    @ real SD files in a small bounded cache; legacy profiles still pin their
+    @ real object until reboot.  Neither case owns RawFile here.
     movs r0, #0
     bx lr
 
