@@ -8,6 +8,7 @@
 
 #define RAW_SOURCE_CAPABILITIES 0x524C0001U
 #define RAW_SOURCE_MAX_ENTRIES 32U
+#define RAW_SOURCE_REPLACE_SLOTS 16U
 // Every open SD file keeps Process9 heap objects alive, and that ~86 KiB heap
 // is shared with the whole system: keep the running game plus one metadata
 // source open at most.
@@ -23,8 +24,10 @@ enum {
     RAW_SOURCE_COMMIT = 7,
     RAW_SOURCE_ABORT = 8,
     RAW_SOURCE_DROP_LAST = 9,
+    RAW_SOURCE_REPLACE = 10,
     RAW_SOURCE_QUERY_STATS = 12,
     RAW_SOURCE_QUERY_HEAP_CLASS = 13,
+    RAW_SOURCE_QUERY_ENTRY = 14,
 };
 
 // Process9 heap free lists: 16 classes of 8..0x80 bytes, 28 classes of
@@ -43,6 +46,7 @@ enum {
     RAW_SOURCE_STAT_HEAP_BUMP_FREE,
     RAW_SOURCE_STAT_HEAP_LISTED_FREE,
     RAW_SOURCE_STAT_HEAP_LARGE_CLASSES,
+    RAW_SOURCE_STAT_REPLACEMENTS,
 };
 
 typedef struct {

@@ -34,6 +34,9 @@
 // Request (1 word): timeoutMs (0 releases immediately; 1..30000 arms once).
 // Reply (1 word): result.
 #define RAW_PROGRAM_CMD_HOLD_SD_QUERIES 0x108U
+// Request (RAW_PROGRAM_RECORD_WORDS): replacement record for an existing TID.
+// Reply (2 words on success, 1 word on error): result, catalog index.
+#define RAW_PROGRAM_CMD_REPLACE        0x109U
 
 #define RAW_PROGRAM_HOLD_MAX_MS        30000U
 

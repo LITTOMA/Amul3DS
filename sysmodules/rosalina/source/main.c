@@ -45,6 +45,7 @@
 
 #include "task_runner.h"
 #include "plugin.h"
+#include "pxi_trace_client.h"
 #include "raw_heap_monitor.h"
 
 bool isN3DS;
@@ -128,6 +129,7 @@ void initSystem(void)
     // Scan and retain the raw-image catalog before HOME asks AM/FS for the
     // donorless virtual titles.  The menu remains available for diagnostics
     // if preparation fails.
+    PxiTraceClient_Init();
     MiscellaneousMenu_AutoPrepareRawImageBridge();
 
     srvSetBlockingPolicy(true); // GetServiceHandle nonblocking if service port is full

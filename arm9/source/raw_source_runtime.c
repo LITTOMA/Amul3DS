@@ -31,6 +31,7 @@ typedef struct RawSource {
     void *outer;
     uint32_t readers;
     uint32_t lastUse;
+    uint32_t opens;
 } RawSource;
 
 // Header of the official 0x400-byte shared path object.
@@ -60,7 +61,7 @@ static uint32_t count, capacity, allocated, openSources, useClock;
 static bool armed, published;
 static volatile uint32_t cachedReads, transientReads;
 static volatile uint32_t openCount, closeCount, evictionCount, peakOpen;
-static volatile uint32_t ncchReleased;
+static volatile uint32_t ncchReleased, replacementCount;
 static struct {
     void *outer, *context, *path;
     uint32_t arg2, arg4, attributes;
@@ -87,7 +88,7 @@ void rawSourceInitialize(const RawSourceApi *newApi)
     armed = published = false;
     cachedReads = transientReads = 0;
     openCount = closeCount = evictionCount = peakOpen = 0;
-    ncchReleased = 0;
+    ncchReleased = replacementCount = 0;
     clearWords(&capture, sizeof(capture));
 }
 
@@ -153,6 +154,8 @@ static int32_t openOuter(RawSource *source, void **outer)
         closeOuter(source, *outer);
         *outer = NULL;
     }
+    else
+        source->opens++;
     return result;
 }
 
@@ -240,6 +243,64 @@ void rawSourceCapture(void *outer, void *context, const uintptr_t *stack)
     api.unlock(guard);
 }
 
+static bool utf16Matches(const uint16_t *stored, const uint16_t *text,
+                         uint32_t length)
+{
+    if(stored == NULL) return false;
+    for(uint32_t i = 0; i < length; i++)
+        if(stored[i] != text[i])
+            return false;
+    return stored[length] == 0;
+}
+
+static uint16_t *findExistingPathText(const uint16_t *text, uint32_t length)
+{
+    for(uint32_t i = 0; i < count; i++)
+        if(utf16Matches(sources[i].pathText, text, length))
+            return sources[i].pathText;
+    return NULL;
+}
+
+static int32_t initEntry(RawSource *source, const uint32_t *command,
+                         uint64_t size)
+{
+    const RawPathHeader *capturedPath = capture.path;
+    const uint16_t *text = capturedPath->text;
+    uint32_t length = capturedPath->length;
+    if(text == NULL || length == 0 || length > 0xfd)
+        return RAW_ERROR;
+
+    // Stored path strings live until reboot; reuse an identical path when
+    // toggling back to a previously used variant to avoid Process9 heap churn.
+    uint16_t *pathText = findExistingPathText(text, length);
+    if(pathText == NULL)
+    {
+        pathText = api.allocate((length + 1) * sizeof(uint16_t));
+        if(pathText == NULL) return RAW_ERROR;
+        for(uint32_t i = 0; i < length; i++)
+            pathText[i] = text[i];
+        pathText[length] = 0;
+    }
+
+    source->titleLow = command[6];
+    source->titleHigh = command[7];
+    source->factory.vtable = api.factoryVtable;
+    source->factory.lock[0] = 1;
+    source->factory.lock[1] = UINT32_MAX;
+    source->view.vtable = (void *)api.backend[1];
+    source->view.offset = command[2];
+    source->view.size = command[4];
+    source->view.continuation = api.backend[0x44 / 4];
+    source->context = capture.context;
+    source->pathText = pathText;
+    source->arg2 = capture.arg2;
+    source->arg4 = capture.arg4;
+    source->attributes = capture.attributes;
+    source->containerSize = size;
+    source->opens = 0;
+    return 0;
+}
+
 static int32_t configure(const uint32_t *command)
 {
     if(!armed || published || capture.outer == NULL || capture.path == NULL ||
@@ -258,45 +319,64 @@ static int32_t configure(const uint32_t *command)
     if(result < 0) return result;
     if(size < (uint64_t)command[2] + command[4]) return RAW_ERROR;
 
-    const RawPathHeader *capturedPath = capture.path;
-    const uint16_t *text = capturedPath->text;
-    uint32_t length = capturedPath->length;
-    if(text == NULL || length == 0 || length > 0xfd)
-        return RAW_ERROR;
-
     if(sources == NULL)
     {
-        sources = api.allocate(capacity * sizeof(*sources));
+        uint32_t totalSlots = capacity + RAW_SOURCE_REPLACE_SLOTS;
+        sources = api.allocate(totalSlots * sizeof(*sources));
         if(sources == NULL) return RAW_ERROR;
-        allocated = capacity;
-        clearWords(sources, capacity * sizeof(*sources));
+        allocated = totalSlots;
+        clearWords(sources, totalSlots * sizeof(*sources));
     }
 
-    uint16_t *pathText = api.allocate((length + 1) * sizeof(uint16_t));
-    if(pathText == NULL) return RAW_ERROR;
-    for(uint32_t i = 0; i < length; i++)
-        pathText[i] = text[i];
-    pathText[length] = 0;
-
     RawSource *source = &sources[count];
+    result = initEntry(source, command, size);
+    if(result < 0) return result;
     source->next = count == 0 ? NULL : &sources[count - 1];
-    source->titleLow = command[6];
-    source->titleHigh = command[7];
-    source->factory.vtable = api.factoryVtable;
-    source->factory.lock[0] = 1;
-    source->factory.lock[1] = UINT32_MAX;
-    source->view.vtable = (void *)api.backend[1];
-    source->view.offset = command[2];
-    source->view.size = command[4];
-    source->view.continuation = api.backend[0x44 / 4];
-    source->context = capture.context;
-    source->pathText = pathText;
-    source->arg2 = capture.arg2;
-    source->arg4 = capture.arg4;
-    source->attributes = capture.attributes;
-    source->containerSize = size;
     ++count;
     cancelCapture(); // Also releases the captured 0x400-byte path object.
+    return 0;
+}
+
+static int32_t replace(const uint32_t *command)
+{
+    if(!armed || !published || sources == NULL || capture.outer == NULL ||
+       capture.path == NULL || command[5] != 0 || command[4] < 0x200 ||
+       command[2] > UINT32_MAX - command[4] || count >= allocated)
+        return RAW_ERROR;
+
+    RawSource *head = (RawSource *)api.backend[0x2c / 4];
+    RawSource *existing = NULL;
+    for(RawSource *cursor = head; cursor != NULL; cursor = cursor->next)
+        if(cursor->titleLow == command[6] && cursor->titleHigh == command[7])
+        {
+            existing = cursor;
+            break;
+        }
+    if(existing == NULL)
+        return RAW_ERROR;
+
+    uint64_t size = 0;
+    int32_t result = getOuterSize(capture.outer, &size);
+    if(result < 0) return result;
+    if(size != command[3] || size < (uint64_t)command[2] + command[4])
+        return RAW_ERROR;
+
+    RawSource *source = &sources[count];
+    result = initEntry(source, command, size);
+    if(result < 0) return result;
+
+    source->next = head;
+    __asm__ volatile("" ::: "memory");
+    api.backend[0x2c / 4] = (uintptr_t)source;
+    ++count;
+    replacementCount++;
+    if(existing->outer != NULL && existing->readers == 0)
+    {
+        closeOuter(existing, existing->outer);
+        existing->outer = NULL;
+        openSources--;
+    }
+    cancelCapture();
     return 0;
 }
 
@@ -389,6 +469,7 @@ static int32_t queryStat(uint32_t index)
         case RAW_SOURCE_STAT_HEAP_BUMP_FREE:
         case RAW_SOURCE_STAT_HEAP_LISTED_FREE:
         case RAW_SOURCE_STAT_HEAP_LARGE_CLASSES: return queryHeapTotals(index);
+        case RAW_SOURCE_STAT_REPLACEMENTS: return replacementCount;
         default: return RAW_ERROR;
     }
 }
@@ -403,9 +484,10 @@ void rawSourceCommand(uint32_t *command)
         case RAW_SOURCE_STATUS: result = 0; break;
         case RAW_SOURCE_QUERY_CAPABILITIES: result = RAW_SOURCE_CAPABILITIES; break;
         case RAW_SOURCE_ARM:
-            if(!armed && !published) { armed = true; result = 0; }
+            if(!armed) { armed = true; result = 0; }
             break;
         case RAW_SOURCE_CONFIGURE: result = configure(command); break;
+        case RAW_SOURCE_REPLACE: result = replace(command); break;
         case RAW_SOURCE_CANCEL: cancelCapture(); result = 0; break;
         case RAW_SOURCE_BEGIN:
         case RAW_SOURCE_ABORT:
@@ -417,8 +499,14 @@ void rawSourceCommand(uint32_t *command)
                 // Size the catalog for exactly the images Rosalina found.
                 capacity = command[2] == 0 || command[2] > RAW_SOURCE_MAX_ENTRIES ?
                            RAW_SOURCE_MAX_ENTRIES : command[2];
-                if(sources != NULL && capacity > allocated)
-                    capacity = allocated;
+                if(sources != NULL)
+                {
+                    uint32_t maxCapacity = allocated > RAW_SOURCE_REPLACE_SLOTS ?
+                                           allocated - RAW_SOURCE_REPLACE_SLOTS :
+                                           allocated;
+                    if(capacity > maxCapacity)
+                        capacity = maxCapacity;
+                }
             }
             result = 0;
             break;
@@ -436,6 +524,10 @@ void rawSourceCommand(uint32_t *command)
             break;
         case RAW_SOURCE_QUERY_STATS: result = queryStat(command[2]); break;
         case RAW_SOURCE_QUERY_HEAP_CLASS: result = queryHeapClass(command[2]); break;
+        case RAW_SOURCE_QUERY_ENTRY:
+            result = sources != NULL && command[2] < count ?
+                     (int32_t)sources[command[2]].opens : RAW_ERROR;
+            break;
     }
     command[0] = 0x00450040;
     command[1] = result;

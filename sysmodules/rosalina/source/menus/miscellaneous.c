@@ -564,6 +564,7 @@ static Result MiscellaneousMenu_CreateDirectoryIfNeeded(FS_Archive archive, cons
 #define RAWIMG_CONFIG_DIRECTORY   "/luma/config"
 #define RAWIMG_CONFIG_PATH        RAWIMG_CONFIG_DIRECTORY "/romlauncher.cfg"
 #define RAWIMG_DATABASE_LOG_PATH  "/luma/logs/romlauncher-db-init.log"
+#define RAWIMG_VARIANT_LOG_PATH   "/luma/logs/romlauncher-variant.log"
 #define RAWIMG_MENU_TEST_TAG      0x49574152U /* "RAWI" */
 #define RAWIMG_APPLICATION_TID_HIGH 0x00040000U
 #define RAWIMG_CIA_MAIN_CONTENT_INDEX 0U
@@ -1844,6 +1845,43 @@ static const char *MiscellaneousMenu_GetRawPathName(const char *path)
     return name;
 }
 
+typedef enum
+{
+    RAWIMG_LIVE_APPLIED = 0,
+    RAWIMG_LIVE_LEGACY_BACKEND,
+    RAWIMG_LIVE_TITLE_RUNNING,
+    RAWIMG_LIVE_NOT_PUBLISHED,
+    RAWIMG_LIVE_NO_SLOTS,
+    RAWIMG_LIVE_PROCESS9_FAILED,
+    RAWIMG_LIVE_PARTIAL,
+} RawImageLiveSwitchResult;
+
+static const RawImageMenuInfo *MiscellaneousMenu_FindHeldRawImage(
+    u32 titleIdLow, u32 titleIdHigh)
+{
+    for(u32 i = 0; i < rawImgHeldCount; i++)
+        if(rawImgHeldInfo[i].titleIdLow == titleIdLow &&
+           rawImgHeldInfo[i].titleIdHigh == titleIdHigh)
+            return &rawImgHeldInfo[i];
+    return NULL;
+}
+
+static bool MiscellaneousMenu_IsRawTitleRunning(u32 titleIdLow, u32 titleIdHigh)
+{
+    FS_ProgramInfo progInfo;
+    u32 pid = 0, launchFlags = 0;
+    u64 titleId = ((u64)titleIdHigh << 32) | titleIdLow;
+    return R_SUCCEEDED(PMDBG_GetCurrentAppInfo(&progInfo, &pid, &launchFlags)) &&
+           progInfo.programId == titleId;
+}
+
+static void MiscellaneousMenu_LogRawVariantSwitch(
+    u64 titleId, u64 oldRomId, u64 newRomId, const char *outcome,
+    Result p9Result, Result pxiResult, Result saveResult);
+
+static RawImageLiveSwitchResult MiscellaneousMenu_ApplyRawVariantLive(
+    const RawImageMenuInfo *choice, Result *outDetailResult);
+
 void MiscellaneousMenu_SelectRawVariant(void)
 {
     MiscellaneousMenu_DetectRawImages(rawImgDetectedInfo,
@@ -1915,6 +1953,10 @@ void MiscellaneousMenu_SelectRawVariant(void)
         }
         else
         {
+            const RawImageMenuInfo *held = MiscellaneousMenu_FindHeldRawImage(
+                rawImgVariantInfo[groupStart].titleIdLow,
+                rawImgVariantInfo[groupStart].titleIdHigh
+            );
             Draw_DrawFormattedString(10, 32, COLOR_WHITE,
                                      "TitleID: %s", titleId);
             u32 first = variantIndex > 6 ? variantIndex - 6 : 0;
@@ -1923,11 +1965,15 @@ void MiscellaneousMenu_SelectRawVariant(void)
             {
                 const RawImageMenuInfo *info =
                     &rawImgVariantInfo[groupStart + i];
+                bool isActive = held != NULL && info->romId == held->romId;
+                bool isConfigured = info->selectionReason != 0;
+                char marker = isActive ? '*' :
+                              isConfigured ? (held == NULL ? '*' : '+') : ' ';
                 Draw_DrawFormattedString(
                     10, 55 + 18 * (i - first),
                     i == variantIndex ? COLOR_GREEN : COLOR_WHITE,
                     "%c%c %.42s", i == variantIndex ? '>' : ' ',
-                    info->selectionReason != 0 ? '*' : ' ',
+                    marker,
                     MiscellaneousMenu_GetRawPathName(info->path)
                 );
             }
@@ -1938,9 +1984,9 @@ void MiscellaneousMenu_SelectRawVariant(void)
             Draw_DrawFormattedString(10, 190, COLOR_WHITE,
                                      "RomId: %s", romId);
             Draw_DrawString(10, 208, COLOR_WHITE,
-                            "* active this boot / selected by config");
+                            "* active this boot   + next reboot");
             Draw_DrawString(10, 225, COLOR_WHITE,
-                            "A: Save selection    B: Titles");
+                            "A: Select variant    B: Titles");
         }
         if(rawImgVariantScanTruncated)
             Draw_DrawString(250, 10, COLOR_RED, "Scan truncated");
@@ -1975,38 +2021,104 @@ void MiscellaneousMenu_SelectRawVariant(void)
         {
             if(!choosingVariant)
             {
+                const RawImageMenuInfo *held = MiscellaneousMenu_FindHeldRawImage(
+                    rawImgVariantInfo[groupStart].titleIdLow,
+                    rawImgVariantInfo[groupStart].titleIdHigh
+                );
                 choosingVariant = true;
                 variantIndex = 0;
                 for(u32 i = 0; i < variants; i++)
-                    if(rawImgVariantInfo[groupStart + i].selectionReason != 0)
+                {
+                    const RawImageMenuInfo *info =
+                        &rawImgVariantInfo[groupStart + i];
+                    if(held != NULL ? info->romId == held->romId :
+                                      info->selectionReason != 0)
                     {
                         variantIndex = i;
                         break;
                     }
+                }
             }
             else
             {
                 const RawImageMenuInfo *choice =
                     &rawImgVariantInfo[groupStart + variantIndex];
-                Result res = MiscellaneousMenu_SaveRawSelection(
-                    choice->titleIdLow, choice->titleIdHigh, choice->romId
+                const RawImageMenuInfo *held = MiscellaneousMenu_FindHeldRawImage(
+                    choice->titleIdLow, choice->titleIdHigh
                 );
+                Result res = 0;
+                Result liveDetail = 0;
+                RawImageLiveSwitchResult liveResult = RAWIMG_LIVE_PROCESS9_FAILED;
+                if(rawImgUsingLazySources && held != NULL &&
+                   held->romId != choice->romId &&
+                   MiscellaneousMenu_IsRawTitleRunning(choice->titleIdLow,
+                                                       choice->titleIdHigh))
+                {
+                    u64 tid = ((u64)choice->titleIdHigh << 32) |
+                              choice->titleIdLow;
+                    MiscellaneousMenu_LogRawVariantSwitch(
+                        tid, held->romId, choice->romId,
+                        "title-running", 0, 0, 0
+                    );
+                    liveResult = RAWIMG_LIVE_TITLE_RUNNING;
+                }
+                else
+                {
+                    res = MiscellaneousMenu_SaveRawSelection(
+                        choice->titleIdLow, choice->titleIdHigh, choice->romId
+                    );
+                    if(R_SUCCEEDED(res))
+                        liveResult = MiscellaneousMenu_ApplyRawVariantLive(
+                            choice, &liveDetail
+                        );
+                }
                 do
                 {
                     Draw_Lock();
                     Draw_ClearFramebuffer();
                     Draw_DrawString(10, 10, COLOR_TITLE, "ROM Launcher");
-                    if(R_SUCCEEDED(res))
-                        Draw_DrawString(
-                            10, 38, COLOR_WHITE,
-                            "Selection saved.\n\nReboot to activate this ROM variant.\n"
-                            "The current boot remains unchanged."
-                        );
-                    else
+                    if(R_FAILED(res))
                         Draw_DrawFormattedString(
                             10, 38, COLOR_RED,
                             "Failed to save selection (0x%08lx).", res
                         );
+                    else if(liveResult == RAWIMG_LIVE_APPLIED)
+                        Draw_DrawString(
+                            10, 38, COLOR_WHITE,
+                            "Variant switched.\n"
+                            "It will be used the next time you start the game.\n"
+                            "The HOME Menu icon updates after a reboot."
+                        );
+                    else if(liveResult == RAWIMG_LIVE_TITLE_RUNNING)
+                        Draw_DrawString(
+                            10, 38, COLOR_WHITE,
+                            "Close the game first, then select the variant again.\n"
+                            "No changes were made."
+                        );
+                    else if(liveResult == RAWIMG_LIVE_PARTIAL)
+                        Draw_DrawFormattedString(
+                            10, 38, COLOR_RED,
+                            "Variant switched, but the save catalog could not be\n"
+                            "updated (0x%08lx).\nReboot before playing.",
+                            (u32)liveDetail
+                        );
+                    else
+                    {
+                        const char *reason =
+                            liveResult == RAWIMG_LIVE_LEGACY_BACKEND ?
+                                "live switching requires 11.8+ lazy backend" :
+                            liveResult == RAWIMG_LIVE_NOT_PUBLISHED ?
+                                "title was not published at boot" :
+                            liveResult == RAWIMG_LIVE_NO_SLOTS ?
+                                "live switch limit reached for this boot" :
+                                "live switch failed";
+                        Draw_DrawFormattedString(
+                            10, 38, COLOR_WHITE,
+                            "Selection saved.\n\nReboot to activate this ROM variant.\n"
+                            "(%s: 0x%08lx)",
+                            reason, (u32)liveDetail
+                        );
+                    }
                     Draw_DrawString(10, 225, COLOR_WHITE, "B: Back");
                     Draw_FlushFramebuffer();
                     Draw_Unlock();
@@ -2137,6 +2249,244 @@ static void MiscellaneousMenu_MakeRawProgram(RawProgramRecord *record,
     record->titleType = 0x40;
     record->titleVersion = info->titleVersion;
     record->contentDiscriminator = info->contentDiscriminator;
+}
+
+static void MiscellaneousMenu_LogRawVariantSwitch(
+    u64 titleId, u64 oldRomId, u64 newRomId, const char *outcome,
+    Result p9Result, Result pxiResult, Result saveResult)
+{
+    FS_Archive archive = 0;
+    Result res = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC,
+                                    fsMakePath(PATH_EMPTY, ""));
+    if(R_SUCCEEDED(res))
+        res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, "/luma");
+    if(R_SUCCEEDED(res))
+        res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, "/luma/logs");
+    if(archive != 0)
+        FSUSER_CloseArchive(archive);
+    if(R_FAILED(res))
+        return;
+
+    int length = sprintf(
+        rawImgDatabaseLogBuffer,
+        "variant-switch tid=%016llx old_romid=%016llx new_romid=%016llx "
+        "outcome=%s p9_result=%08lx pxi_result=%08lx save_result=%08lx\n",
+        titleId, oldRomId, newRomId, outcome,
+        (u32)p9Result, (u32)pxiResult, (u32)saveResult
+    );
+
+    IFile file = {0};
+    u64 size = 0, written = 0;
+    if(R_FAILED(IFile_Open(&file, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""),
+                           fsMakePath(PATH_ASCII, RAWIMG_VARIANT_LOG_PATH),
+                           FS_OPEN_CREATE | FS_OPEN_WRITE)))
+        return;
+    if(R_SUCCEEDED(IFile_GetSize(&file, &size)))
+    {
+        file.pos = size;
+        IFile_Write(&file, &written, rawImgDatabaseLogBuffer, (u32)length,
+                    FS_WRITE_FLUSH);
+    }
+    IFile_Close(&file);
+}
+
+static Result MiscellaneousMenu_CreateRawSaveVariantDirectory(
+    const RawImageMenuInfo *info)
+{
+    char titleId[17];
+    char romId[17];
+    char titlePath[] = RAWIMG_SAVE_DIRECTORY "/0000000000000000";
+    char variantPath[] =
+        RAWIMG_SAVE_DIRECTORY "/0000000000000000/0000000000000000";
+    FS_Archive archive = 0;
+
+    Result res = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC,
+                                    fsMakePath(PATH_EMPTY, ""));
+    if(R_SUCCEEDED(res))
+        res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, "/luma");
+    if(R_SUCCEEDED(res))
+        res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, "/luma/roms");
+    if(R_SUCCEEDED(res))
+        res = MiscellaneousMenu_CreateDirectoryIfNeeded(
+            archive, RAWIMG_SAVE_DIRECTORY
+        );
+    if(R_SUCCEEDED(res))
+    {
+        MiscellaneousMenu_FormatRawTitleId(titleId, info->titleIdLow,
+                                            info->titleIdHigh);
+        memcpy(titlePath + sizeof(titlePath) - sizeof(titleId), titleId,
+               sizeof(titleId));
+        res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, titlePath);
+    }
+    if(R_SUCCEEDED(res))
+    {
+        MiscellaneousMenu_FormatRawHex64(romId, info->romId);
+        memcpy(variantPath + 12, titleId, 16);
+        memcpy(variantPath + 29, romId, sizeof(romId));
+        res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, variantPath);
+    }
+    if(archive != 0)
+        FSUSER_CloseArchive(archive);
+    return res;
+}
+
+static RawImageLiveSwitchResult MiscellaneousMenu_ApplyRawVariantLive(
+    const RawImageMenuInfo *choice, Result *outDetailResult)
+{
+    u64 titleId = ((u64)choice->titleIdHigh << 32) | choice->titleIdLow;
+    u64 oldRomId = 0;
+    Result p9Res = 0, pxiRes = 0, saveRes = 0;
+
+    if(outDetailResult != NULL)
+        *outDetailResult = 0;
+
+    if(!rawImgUsingLazySources)
+    {
+        MiscellaneousMenu_LogRawVariantSwitch(
+            titleId, 0, choice->romId, "legacy-backend", 0, 0, 0
+        );
+        return RAWIMG_LIVE_LEGACY_BACKEND;
+    }
+
+    u32 heldIndex = rawImgHeldCount;
+    for(u32 i = 0; i < rawImgHeldCount; i++)
+    {
+        if(rawImgHeldInfo[i].titleIdLow == choice->titleIdLow &&
+           rawImgHeldInfo[i].titleIdHigh == choice->titleIdHigh)
+        {
+            heldIndex = i;
+            oldRomId = rawImgHeldInfo[i].romId;
+            break;
+        }
+    }
+    if(heldIndex == rawImgHeldCount)
+    {
+        MiscellaneousMenu_LogRawVariantSwitch(
+            titleId, 0, choice->romId, "not-published", 0, 0, 0
+        );
+        return RAWIMG_LIVE_NOT_PUBLISHED;
+    }
+    if(oldRomId == choice->romId)
+    {
+        MiscellaneousMenu_LogRawVariantSwitch(
+            titleId, oldRomId, choice->romId, "already-active", 0, 0, 0
+        );
+        return RAWIMG_LIVE_APPLIED;
+    }
+
+    if(MiscellaneousMenu_IsRawTitleRunning(choice->titleIdLow,
+                                           choice->titleIdHigh))
+    {
+        MiscellaneousMenu_LogRawVariantSwitch(
+            titleId, oldRomId, choice->romId, "title-running", 0, 0, 0
+        );
+        return RAWIMG_LIVE_TITLE_RUNNING;
+    }
+
+    if((choice->fileSize >> 32) != 0 || choice->fileSize == 0 ||
+       (choice->ncchOffset >> 32) != 0 || (choice->ncchSize >> 32) != 0 ||
+       choice->ncchSize < 0x200 || choice->ncchOffset > choice->fileSize ||
+       choice->ncchSize > choice->fileSize - choice->ncchOffset)
+    {
+        p9Res = (Result)-1;
+        if(outDetailResult != NULL)
+            *outDetailResult = p9Res;
+        MiscellaneousMenu_LogRawVariantSwitch(
+            titleId, oldRomId, choice->romId, "invalid-layout", p9Res, 0, 0
+        );
+        return RAWIMG_LIVE_PROCESS9_FAILED;
+    }
+
+    Result replStat = PxiTraceClient_RawImageControl(
+        RAWIMG_ACTION_QUERY_SOURCE_STATS, RAWIMG_SOURCE_STAT_REPLACEMENTS,
+        0, 0, 0, NULL
+    );
+    if(R_SUCCEEDED(replStat) && (u32)replStat >= RAWIMG_REPLACE_SLOTS)
+    {
+        MiscellaneousMenu_LogRawVariantSwitch(
+            titleId, oldRomId, choice->romId, "no-slots", 0, 0, 0
+        );
+        return RAWIMG_LIVE_NO_SLOTS;
+    }
+
+    saveRes = MiscellaneousMenu_CreateRawSaveVariantDirectory(choice);
+    if(R_FAILED(saveRes))
+    {
+        if(outDetailResult != NULL)
+            *outDetailResult = saveRes;
+        MiscellaneousMenu_LogRawVariantSwitch(
+            titleId, oldRomId, choice->romId, "save-dir-failed", 0, 0, saveRes
+        );
+        return RAWIMG_LIVE_PROCESS9_FAILED;
+    }
+
+    p9Res = (Result)-1;
+    for(u32 attempt = 0; attempt < 2; attempt++)
+    {
+        IFile romFile = {0};
+        p9Res = PxiTraceClient_RawImageControl(
+            RAWIMG_ACTION_ARM_CAPTURE, 0, 0,
+            choice->titleIdLow, choice->titleIdHigh, NULL
+        );
+        if(R_SUCCEEDED(p9Res))
+            p9Res = IFile_Open(
+                &romFile, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""),
+                MiscellaneousMenu_MakeRawImagePath(choice->path), FS_OPEN_READ
+            );
+        if(R_SUCCEEDED(p9Res))
+            p9Res = PxiTraceClient_ReplaceRawSource(
+                (u32)choice->ncchOffset, (u32)choice->fileSize,
+                (u32)choice->ncchSize, choice->titleIdLow,
+                choice->titleIdHigh, NULL
+            );
+        if(romFile.handle != 0)
+            IFile_Close(&romFile);
+        if(R_SUCCEEDED(p9Res))
+            break;
+        PxiTraceClient_RawImageControl(RAWIMG_ACTION_CANCEL, 0, 0, 0, 0, NULL);
+    }
+    if(R_FAILED(p9Res))
+    {
+        if(outDetailResult != NULL)
+            *outDetailResult = p9Res;
+        MiscellaneousMenu_LogRawVariantSwitch(
+            titleId, oldRomId, choice->romId, "process9-failed", p9Res, 0, 0
+        );
+        return RAWIMG_LIVE_PROCESS9_FAILED;
+    }
+
+    RawProgramRecord rawProgram;
+    MiscellaneousMenu_MakeRawProgram(&rawProgram, choice);
+    pxiRes = PxiTraceClient_ReplaceRawProgram(&rawProgram, NULL);
+    if(R_FAILED(pxiRes))
+    {
+        if(outDetailResult != NULL)
+            *outDetailResult = pxiRes;
+        MiscellaneousMenu_LogRawVariantSwitch(
+            titleId, oldRomId, choice->romId, "partial-pxi", p9Res, pxiRes, 0
+        );
+        return RAWIMG_LIVE_PARTIAL;
+    }
+
+    rawImgHeldInfo[heldIndex] = *choice;
+    rawImgHeldInfo[heldIndex].selectionReason = RAWIMG_SELECTION_CONFIGURED;
+    saveRes = MiscellaneousMenu_PrepareRawSaveCatalog(rawImgHeldInfo,
+                                                      rawImgHeldCount);
+    if(R_FAILED(saveRes))
+    {
+        if(outDetailResult != NULL)
+            *outDetailResult = saveRes;
+        MiscellaneousMenu_LogRawVariantSwitch(
+            titleId, oldRomId, choice->romId, "partial-save",
+            p9Res, pxiRes, saveRes
+        );
+        return RAWIMG_LIVE_PARTIAL;
+    }
+
+    MiscellaneousMenu_LogRawVariantSwitch(
+        titleId, oldRomId, choice->romId, "applied", p9Res, pxiRes, saveRes
+    );
+    return RAWIMG_LIVE_APPLIED;
 }
 
 bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
@@ -2577,11 +2927,20 @@ Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped)
     Result rawImageDiagnosticRes =
         PxiTraceClient_GetRawImageDiagnostic(rawImageDiagnostic);
     u32 sourceStats[RAWIMG_SOURCE_STAT_COUNT] = {0};
+    u32 sourceReplacements = 0;
     if(rawImgUsingLazySources)
+    {
         for(u32 i = 0; i < RAWIMG_SOURCE_STAT_COUNT; i++)
             sourceStats[i] = (u32)PxiTraceClient_RawImageControl(
                 RAWIMG_ACTION_QUERY_SOURCE_STATS, i, 0, 0, 0, NULL
             );
+        Result replStat = PxiTraceClient_RawImageControl(
+            RAWIMG_ACTION_QUERY_SOURCE_STATS,
+            RAWIMG_SOURCE_STAT_REPLACEMENTS, 0, 0, 0, NULL
+        );
+        if(R_SUCCEEDED(replStat))
+            sourceReplacements = (u32)replStat;
+    }
 
     FS_Archive archive = 0;
     res = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""));
@@ -2604,7 +2963,7 @@ Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped)
 
     // This writer is also called from the 0xD00-byte ErrDisp thread stack.
     // Keep the formatting scratch buffer out of that constrained stack.
-    static char line[1024];
+    static char line[1280];
     int length = sprintf(
         line,
             "Luma3DS raw NCCH content provider VTE69-cia-main-update (format v%lu)\n"
@@ -2612,7 +2971,7 @@ Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped)
         "focus=multi-ROM TitleID catalog; content=ROM save=directory-redirection source_lifecycle=%s\n"
         "autoprep_stage=%lu name=%s index=%lu result=%08lx captured=%lu target=%lu snapshot_magic=%08lx snapshot_flags=%08lx snapshot_outer=%08lx\n"
         "rawimg_diag_result=%08lx magic=%08lx flags=%08lx active_outer=%08lx last_result=%08lx ncch_size=%08lx installed_metadata_bypass=raw-content-size-check pool_capacity=%u\n"
-        "source_stats cached_reads=%lu transient_reads=%lu opens=%lu closes=%lu evictions=%lu currently_open=%lu peak_open=%lu ncch_released=%lu\n"
+        "source_stats cached_reads=%lu transient_reads=%lu opens=%lu closes=%lu evictions=%lu currently_open=%lu peak_open=%lu ncch_released=%lu replacements=%lu\n"
         "cia_outer_titlekey_aes_cbc_unsupported=1 encrypted_cia_seen=%u\n"
         "cia_policy=00040000-index0-executable-cxi non_application_cia_seen=%u invalid_main_cxi_seen=%u\n"
         "variants=%lu duplicate_titleids=%lu scan_truncated=%u config=%s\n"
@@ -2635,6 +2994,7 @@ Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped)
         RAWIMG_FILE_POOL_CAPACITY,
         sourceStats[0], sourceStats[1], sourceStats[2], sourceStats[3],
         sourceStats[4], sourceStats[5], sourceStats[6], sourceStats[7],
+        sourceReplacements,
         rawImgSawUnsupportedCiaEncryption ? 1 : 0,
         rawImgSawNonApplicationCia ? 1 : 0,
         rawImgSawCiaWithoutExecutableMain ? 1 : 0,
@@ -2664,6 +3024,23 @@ Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped)
     }
     if(R_SUCCEEDED(res) && rawImgHeldCount != 0)
         res = MiscellaneousMenu_WritePxiTraceLine(&file, "\n", 1);
+
+    if(R_SUCCEEDED(res) && rawImgUsingLazySources)
+    {
+        u32 totalEntries = rawImgHeldCount + sourceReplacements;
+        if(totalEntries > RAWIMG_FILE_POOL_CAPACITY + RAWIMG_REPLACE_SLOTS)
+            totalEntries = RAWIMG_FILE_POOL_CAPACITY + RAWIMG_REPLACE_SLOTS;
+        for(u32 i = 0; R_SUCCEEDED(res) && i < totalEntries; i++)
+        {
+            u32 opens = 0;
+            if(R_FAILED(PxiTraceClient_QueryRawSourceEntry(i, &opens)))
+                break;
+            length = sprintf(line, "source_entry[%lu] opens=%lu\n", i, opens);
+            res = MiscellaneousMenu_WritePxiTraceLine(&file, line, (u32)length);
+        }
+        if(R_SUCCEEDED(res) && totalEntries != 0)
+            res = MiscellaneousMenu_WritePxiTraceLine(&file, "\n", 1);
+    }
 
     for(u32 i = 0; R_SUCCEEDED(res) && i < rawImgVariantCount; i++)
     {

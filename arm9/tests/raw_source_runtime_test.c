@@ -35,10 +35,13 @@ _Static_assert(offsetof(MockPath, buffer) == offsetof(RawPathHeader, text) &&
                "mock path header");
 
 static const char pathAscii[] = "/games/raw.3ds";
-static uint8_t arena[RAW_SOURCE_MAX_ENTRIES * sizeof(RawSource) + 0x1000];
+static const char altPathAscii[] = "/games/alt_variant.3ds";
+static uint8_t arena[(RAW_SOURCE_MAX_ENTRIES + RAW_SOURCE_REPLACE_SLOTS) * sizeof(RawSource) + 0x2000];
 static size_t arenaUsed;
 static size_t catalogSize;
+static unsigned pathAllocations;
 static MockPath capturedPath;
+static MockPath altCapturedPath;
 static MockPath createdPaths[4];
 static unsigned livePaths;
 static unsigned opens;
@@ -58,7 +61,11 @@ static void *mockAllocate(size_t size)
     if(catalogSize == 0)
         catalogSize = size;
     else
-        assert(size == (sizeof(pathAscii)) * sizeof(uint16_t));
+    {
+        assert(size == sizeof(pathAscii) * sizeof(uint16_t) ||
+               size == sizeof(altPathAscii) * sizeof(uint16_t));
+        pathAllocations++;
+    }
     size = (size + 7) & ~(size_t)7;
     assert(arenaUsed + size <= sizeof(arena));
     void *block = arena + arenaUsed;
@@ -67,14 +74,21 @@ static void *mockAllocate(size_t size)
     return block;
 }
 
-static int pathMatches(const MockPath *path)
+static int pathMatchesAscii(const MockPath *path, const char *ascii,
+                            uint32_t length)
 {
-    if(path->length != sizeof(pathAscii) - 1)
+    if(path->length != length)
         return 0;
-    for(uint32_t i = 0; i <= path->length; i++)
-        if(path->buffer[i] != (uint16_t)pathAscii[i])
+    for(uint32_t i = 0; i <= length; i++)
+        if(path->buffer[i] != (uint16_t)ascii[i])
             return 0;
     return 1;
+}
+
+static int pathMatches(const MockPath *path)
+{
+    return pathMatchesAscii(path, pathAscii, sizeof(pathAscii) - 1) ||
+           pathMatchesAscii(path, altPathAscii, sizeof(altPathAscii) - 1);
 }
 
 static int32_t mockGetSize(void *object, uint64_t *size)
@@ -145,9 +159,10 @@ static void mockClose(void *context, void *object)
 
 static void mockPathRetain(void **destination, void **source)
 {
-    assert(source != NULL && *source == &capturedPath);
+    assert(source != NULL &&
+           (*source == &capturedPath || *source == &altCapturedPath));
     *destination = *source;
-    capturedPath.refs++;
+    ((MockPath *)*source)->refs++;
 }
 
 static void mockPathRelease(void **holder)
@@ -212,6 +227,21 @@ static int32_t control(uint32_t action, uint32_t offset, uint32_t size,
     return (int32_t)command[1];
 }
 
+static int32_t controlReplace(uint32_t offset, uint32_t fileSize,
+                              uint32_t ncchSize, uint32_t titleLow,
+                              uint32_t titleHigh)
+{
+    uint32_t command[8] = {0};
+    command[1] = RAW_SOURCE_REPLACE;
+    command[2] = offset;
+    command[3] = fileSize;
+    command[4] = ncchSize;
+    command[6] = titleLow;
+    command[7] = titleHigh;
+    rawSourceCommand(command);
+    assert(command[0] == 0x00450040);
+    return (int32_t)command[1];
+}
 static void capturePathOf(MockPath *path)
 {
     uintptr_t stack[0x6c / 4] = {0};
@@ -239,9 +269,19 @@ static void configureSource(uint32_t titleLow)
 
 static RawSource *sourceFor(uint32_t titleLow)
 {
-    for(uint32_t i = 0; i < count; i++)
-        if(sources[i].titleLow == titleLow)
-            return &sources[i];
+    if(published)
+    {
+        for(RawSource *cursor = (RawSource *)backend[0x2c / 4];
+            cursor != NULL; cursor = cursor->next)
+            if(cursor->titleLow == titleLow)
+                return cursor;
+    }
+    else
+    {
+        for(uint32_t i = 0; i < count; i++)
+            if(sources[i].titleLow == titleLow)
+                return &sources[i];
+    }
     assert(!"unknown source");
     return NULL;
 }
@@ -310,6 +350,10 @@ int main(void)
     capturedPath.length = sizeof(pathAscii) - 1;
     for(uint32_t i = 0; i < sizeof(pathAscii); i++)
         capturedPath.text[i] = (uint16_t)pathAscii[i];
+    altCapturedPath.buffer = altCapturedPath.text;
+    altCapturedPath.length = sizeof(altPathAscii) - 1;
+    for(uint32_t i = 0; i < sizeof(altPathAscii); i++)
+        altCapturedPath.text[i] = (uint16_t)altPathAscii[i];
     memset(backend, 0, sizeof(backend));
     memset(outerVtable, 0, sizeof(outerVtable));
     outerVtable[0x10 / 4] = (uintptr_t)mockGetSize;
@@ -360,7 +404,7 @@ int main(void)
     // The 0x400-byte path object is copied and released during configure.
     configureSource(1);
     assert(capturedPath.refs == 0);
-    assert(catalogSize == TEST_SOURCES * sizeof(RawSource));
+    assert(catalogSize == (TEST_SOURCES + RAW_SOURCE_REPLACE_SLOTS) * sizeof(RawSource));
     assert(control(RAW_SOURCE_DROP_LAST, 0, 0, 0, 0) == 0);
 
     configureSource(1);
@@ -385,7 +429,15 @@ int main(void)
                sourceFor(title)->pathText[0] == '/');
     assert(control(RAW_SOURCE_COMMIT, 0, 0, 0, 0) == 0);
     assert((RawSource *)backend[0x2c / 4] == sourceFor(TEST_SOURCES));
-    assert(control(RAW_SOURCE_ARM, 0, 0, 0, 0) == RAW_ERROR);
+    // Post-commit ARM + CANCEL must work (for live variant replacement), while
+    // CONFIGURE and ABORT remain rejected after publication.
+    assert(control(RAW_SOURCE_ARM, 0, 0, 0, 0) == 0);
+    capturePath();
+    assert(capturedPath.refs == 1);
+    assert(control(RAW_SOURCE_CONFIGURE, NCCH_OFFSET, NCCH_SIZE,
+                   TEST_SOURCES + 2, 0x00040000) == RAW_ERROR);
+    assert(control(RAW_SOURCE_CANCEL, 0, 0, 0, 0) == 0);
+    assert(capturedPath.refs == 0);
     assert(control(RAW_SOURCE_ABORT, 0, 0, 0, 0) == RAW_BUSY);
     assert(activeFiles == 0);
 
@@ -537,5 +589,88 @@ int main(void)
     assert(control(RAW_SOURCE_QUERY_HEAP_CLASS, 45, 0, 0, 0) == 0);
     assert(control(RAW_SOURCE_QUERY_HEAP_CLASS, RAW_SOURCE_HEAP_CLASSES,
                    0, 0, 0) == RAW_ERROR);
+
+    // Phase 2 live variant replacement tests.
+    assert(control(RAW_SOURCE_QUERY_STATS, RAW_SOURCE_STAT_REPLACEMENTS,
+                   0, 0, 0) == 0);
+    assert(control(RAW_SOURCE_QUERY_ENTRY, TEST_SOURCES, 0, 0, 0) == RAW_ERROR);
+
+    // Container size mismatch must fail without mutating the list or slots.
+    RawSource *oldTitle1 = sourceFor(1);
+    uint32_t oldTitle1Index = (uint32_t)(oldTitle1 - sources);
+    int32_t oldTitle1Opens = control(RAW_SOURCE_QUERY_ENTRY, oldTitle1Index,
+                                     0, 0, 0);
+    assert(oldTitle1Opens > 0);
+    assert(control(RAW_SOURCE_ARM, 0, 0, 0, 0) == 0);
+    capturePath();
+    assert(controlReplace(NCCH_OFFSET, CONTAINER_SIZE + 0x200, NCCH_SIZE,
+                          1, 0x00040000) == RAW_ERROR);
+    assert(control(RAW_SOURCE_CANCEL, 0, 0, 0, 0) == 0);
+    assert(capturedPath.refs == 0);
+    assert(sourceFor(1) == oldTitle1);
+
+    // Unknown TitleID must also fail cleanly.
+    assert(control(RAW_SOURCE_ARM, 0, 0, 0, 0) == 0);
+    capturePath();
+    assert(controlReplace(NCCH_OFFSET, CONTAINER_SIZE, NCCH_SIZE,
+                          99, 0x00040000) == RAW_ERROR);
+    assert(control(RAW_SOURCE_CANCEL, 0, 0, 0, 0) == 0);
+
+    // Replacement #1 (new variant path): allocates pathText once and prepends
+    // the new entry at head while old entry stays valid.
+    unsigned allocsBeforeAlt = pathAllocations;
+    assert(control(RAW_SOURCE_ARM, 0, 0, 0, 0) == 0);
+    capturePathOf(&altCapturedPath);
+    assert(controlReplace(NCCH_OFFSET, CONTAINER_SIZE, NCCH_SIZE,
+                          1, 0x00040000) == 0);
+    assert(altCapturedPath.refs == 0);
+    assert(pathAllocations == allocsBeforeAlt + 1);
+    RawSource *newTitle1 = sourceFor(1);
+    assert(newTitle1 != oldTitle1);
+    assert(newTitle1->pathText != oldTitle1->pathText);
+    assert((RawSource *)backend[0x2c / 4] == newTitle1);
+    assert(control(RAW_SOURCE_QUERY_STATS, RAW_SOURCE_STAT_REPLACEMENTS,
+                   0, 0, 0) == 1);
+    assert(control(RAW_SOURCE_QUERY_ENTRY, TEST_SOURCES, 0, 0, 0) == 0);
+
+    // Reading via the newly published head increments only the new entry's opens.
+    assert(readSource(1) == 0);
+    assert(control(RAW_SOURCE_QUERY_ENTRY, TEST_SOURCES, 0, 0, 0) == 1);
+    assert(control(RAW_SOURCE_QUERY_ENTRY, oldTitle1Index, 0, 0, 0) ==
+           oldTitle1Opens);
+
+    // An existing InstalledTitleState holding the old RawView still works.
+    uint8_t oldBuf[32] = {0};
+    uint32_t oldBytesRead = 0;
+    assert(rawSourceRead(&oldTitle1->view, &oldBytesRead, 0x30,
+                         oldBuf, 4, sizeof(oldBuf)) == 0);
+    assert(oldBytesRead == sizeof(oldBuf));
+    assert(control(RAW_SOURCE_QUERY_ENTRY, oldTitle1Index, 0, 0, 0) ==
+           oldTitle1Opens + 1);
+
+    // Switching back to the original path and toggling back to alt must reuse
+    // existing pathText allocations (zero new heap allocations).
+    unsigned allocsBeforeToggle = pathAllocations;
+    for(uint32_t slot = 1; slot < RAW_SOURCE_REPLACE_SLOTS; slot++)
+    {
+        MockPath *targetPath = (slot & 1) != 0 ? &capturedPath : &altCapturedPath;
+        assert(control(RAW_SOURCE_ARM, 0, 0, 0, 0) == 0);
+        capturePathOf(targetPath);
+        assert(controlReplace(NCCH_OFFSET, CONTAINER_SIZE, NCCH_SIZE,
+                              1, 0x00040000) == 0);
+        assert(targetPath->refs == 0);
+        assert((RawSource *)backend[0x2c / 4] == &sources[TEST_SOURCES + slot]);
+        assert(sources[TEST_SOURCES + slot].pathText ==
+               ((slot & 1) != 0 ? oldTitle1->pathText : newTitle1->pathText));
+    }
+    assert(pathAllocations == allocsBeforeToggle);
+    assert(control(RAW_SOURCE_QUERY_STATS, RAW_SOURCE_STAT_REPLACEMENTS,
+                   0, 0, 0) == (int32_t)RAW_SOURCE_REPLACE_SLOTS);
+    assert(control(RAW_SOURCE_ARM, 0, 0, 0, 0) == 0);
+    capturePath();
+    assert(controlReplace(NCCH_OFFSET, CONTAINER_SIZE, NCCH_SIZE,
+                          1, 0x00040000) == RAW_ERROR);
+    assert(control(RAW_SOURCE_CANCEL, 0, 0, 0, 0) == 0);
+    assert(capturedPath.refs == 0);
     return 0;
 }

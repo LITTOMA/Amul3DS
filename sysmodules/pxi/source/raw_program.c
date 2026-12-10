@@ -406,5 +406,54 @@ bool RawProgram_HandleLocalCommand(u32 *cmdbuf)
         return true;
     }
 
+    if(commandId == RAW_PROGRAM_CMD_REPLACE)
+    {
+        if(cmdbuf[0] != IPC_MakeHeader(RAW_PROGRAM_CMD_REPLACE,
+                                       RAW_PROGRAM_RECORD_WORDS, 0))
+        {
+            cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_REPLACE, 1, 0);
+            cmdbuf[1] = (Result)-1;
+            return true;
+        }
+
+        RawProgramRecord next;
+        memcpy(&next, cmdbuf + 1, sizeof(next));
+        if(!rawProgramRecordIsValid(&next))
+        {
+            cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_REPLACE, 1, 0);
+            cmdbuf[1] = (Result)-1;
+            return true;
+        }
+
+        RecursiveLock_Lock(&g_rawProgramLock);
+        bool accepted = g_rawProgramPublished && !g_rawProgramStaging &&
+                        g_rawProgramPublishedCount != 0;
+        u32 index = 0;
+        if(accepted)
+        {
+            accepted = false;
+            for(u32 i = 0; i < g_rawProgramPublishedCount; i++)
+            {
+                if(g_rawPrograms[i].titleIdLow == next.titleIdLow &&
+                   g_rawPrograms[i].titleIdHigh == next.titleIdHigh)
+                {
+                    next.generation = g_rawPrograms[i].generation;
+                    g_rawPrograms[i] = next;
+                    index = i;
+                    accepted = true;
+                    break;
+                }
+            }
+        }
+        RecursiveLock_Unlock(&g_rawProgramLock);
+
+        cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_REPLACE,
+                                   accepted ? 2 : 1, 0);
+        cmdbuf[1] = accepted ? 0 : (Result)-1;
+        if(accepted)
+            cmdbuf[2] = index;
+        return true;
+    }
+
     return false;
 }
