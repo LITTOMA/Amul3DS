@@ -84,9 +84,16 @@ static void releaseStaticBuffers(u32 *src, u32 nb)
     *src = val;
 }
 
+#define SENDER_FIXED_HANDLES 4
+
 void sender(void)
 {
-    Handle handles[12] = {terminationRequestedEvent, sessionManager.sendAllBuffersToArm9Event, sessionManager.replySemaphore};
+    Handle handles[SENDER_FIXED_HANDLES + 9] = {
+        terminationRequestedEvent,
+        sessionManager.sendAllBuffersToArm9Event,
+        sessionManager.replySemaphore,
+        RawProgram_GetHoldTimer()
+    };
     Handle replyTarget = 0;
     Result res = 0;
     s32 index;
@@ -109,6 +116,11 @@ void sender(void)
             {
                 SessionData *data = &sessionManager.sessionData[i];
                 if(data->handle == 0 || data->state != STATE_RECEIVED_FROM_ARM11)
+                    continue;
+
+                if(i == 7 && RawProgram_ShouldHold(data->requestCommandId,
+                                                   data->requestParam1,
+                                                   data->requestParam2))
                     continue;
 
                 if(sessionManager.sendingDisabled)
@@ -137,6 +149,10 @@ void sender(void)
                 }
 
                 RecursiveLock_Lock(&data->lock);
+                if(i == 7)
+                    RawProgram_NoteAmSent(data->requestCommandId,
+                                          data->requestParam1,
+                                          data->requestParam2);
                 data->state = STATE_SENT_TO_ARM9;
                 res = sendPXICmdbuf(&terminationRequestedEvent, data->arm9ServiceId, data->buffer);
                 RecursiveLock_Unlock(&data->lock);
@@ -153,13 +169,13 @@ void sender(void)
         {
             if(sessionManager.sessionData[i].handle != 0 && sessionManager.sessionData[i].state == STATE_IDLE)
             {
-                handles[3 + nbIdleSessions] = sessionManager.sessionData[i].handle;
+                handles[SENDER_FIXED_HANDLES + nbIdleSessions] = sessionManager.sessionData[i].handle;
                 posToServiceId[nbIdleSessions++] = i;
             }
         }
 
         RecursiveLock_Unlock(&sessionManager.senderLock);
-        res = svcReplyAndReceive(&index, handles, 3 + nbIdleSessions, replyTarget);
+        res = svcReplyAndReceive(&index, handles, SENDER_FIXED_HANDLES + nbIdleSessions, replyTarget);
         RecursiveLock_Lock(&sessionManager.senderLock);
 
         if((u32)res == 0xC920181A) //session closed by remote
@@ -169,8 +185,11 @@ void sender(void)
             if(index == -1)
                 for(i = 0; i < 9 && replyTarget != sessionManager.sessionData[i].handle; i++);
 
+            else if(index >= SENDER_FIXED_HANDLES &&
+                    (u32)index < SENDER_FIXED_HANDLES + nbIdleSessions)
+                i = posToServiceId[index - SENDER_FIXED_HANDLES];
             else
-                i = posToServiceId[index - 3];
+                i = 9;
 
             if(i >= 9) svcBreak(USERBREAK_PANIC);
 
@@ -179,7 +198,7 @@ void sender(void)
             continue;
         }
 
-        else if(R_FAILED(res) || (u32)index >= 3 + nbIdleSessions)
+        else if(R_FAILED(res) || (u32)index >= SENDER_FIXED_HANDLES + nbIdleSessions)
             svcBreak(USERBREAK_PANIC);
 
         switch(index)
@@ -238,9 +257,14 @@ void sender(void)
                 break;
             }
 
+            case 3: // raw catalog hold timer
+                RawProgram_ExpireHold();
+                replyTarget = 0;
+                continue;
+
             default: //arm11 command received
             {
-                u32 serviceId = posToServiceId[index - 3];
+                u32 serviceId = posToServiceId[index - SENDER_FIXED_HANDLES];
                 SessionData *data = &sessionManager.sessionData[serviceId];
                 RecursiveLock_Lock(&data->lock);
 
@@ -252,6 +276,8 @@ void sender(void)
                    (RawProgram_HandleLocalCommand(cmdbuf) ||
                     PxiTrace_HandleLocalCommand(cmdbuf)))
                 {
+                    if(RawProgram_TakeHoldRelease())
+                        svcSignalEvent(sessionManager.sendAllBuffersToArm9Event);
                     replyTarget = data->handle;
                     RecursiveLock_Unlock(&data->lock);
                     break;
@@ -297,6 +323,10 @@ void sender(void)
                 data->requestParam1 = bufSize >= 2 * sizeof(u32) ? cmdbuf[1] : 0;
                 data->requestParam2 = bufSize >= 3 * sizeof(u32) ? cmdbuf[2] : 0;
                 data->requestParam3 = bufSize >= 4 * sizeof(u32) ? cmdbuf[3] : 0;
+                if(serviceId == 7)
+                    RawProgram_NoteAmReceived(data->requestCommandId,
+                                              data->requestParam1,
+                                              data->requestParam2);
 
                 // Raw titles retain the official SD media identity.  Process9
                 // diverts only the matching InstalledTitleState's NCCH source.

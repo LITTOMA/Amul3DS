@@ -257,6 +257,65 @@ Result PxiTraceClient_CommitRawPrograms(u32 *count, u32 *generation)
     return res;
 }
 
+Result PxiTraceClient_HoldSdTitleQueries(u32 timeoutMs)
+{
+    Handle handle = 0;
+    Result res = srvGetServiceHandle(&handle, "pxi:dev");
+    if(R_FAILED(res))
+        return res;
+
+    u32 *cmdbuf = getThreadCommandBuffer();
+    cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_HOLD_SD_QUERIES, 1, 0);
+    cmdbuf[1] = timeoutMs;
+    res = svcSendSyncRequest(handle);
+    if(R_SUCCEEDED(res))
+    {
+        if(cmdbuf[0] != IPC_MakeHeader(RAW_PROGRAM_CMD_HOLD_SD_QUERIES, 1, 0))
+            res = (Result)-1;
+        else
+            res = cmdbuf[1];
+    }
+
+    svcCloseHandle(handle);
+    return res;
+}
+
+Result PxiTraceClient_GetRawProgramStatus(RawProgramStatus *status)
+{
+    if(status != NULL)
+        memset(status, 0, sizeof(*status));
+
+    Handle handle = 0;
+    Result res = srvGetServiceHandle(&handle, "pxi:dev");
+    if(R_FAILED(res))
+        return res;
+
+    u32 *cmdbuf = getThreadCommandBuffer();
+    cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_STATUS, 0, 0);
+    res = svcSendSyncRequest(handle);
+    if(R_SUCCEEDED(res))
+    {
+        if(cmdbuf[0] != IPC_MakeHeader(RAW_PROGRAM_CMD_STATUS, 9, 0))
+            res = (Result)-1;
+        else
+        {
+            res = cmdbuf[1];
+            if(R_SUCCEEDED(res) && status != NULL)
+            {
+                status->earlySdTitleQueries = cmdbuf[2];
+                status->firstEarlyCommand = cmdbuf[3];
+                status->firstEarlyTick = (u64)cmdbuf[5] << 32 | cmdbuf[4];
+                status->heldRequests = cmdbuf[6];
+                status->holdOutcome = cmdbuf[7];
+                status->holdReleaseTick = (u64)cmdbuf[9] << 32 | cmdbuf[8];
+            }
+        }
+    }
+
+    svcCloseHandle(handle);
+    return res;
+}
+
 Result PxiTraceClient_GetRawProgram(u32 index, RawProgramRecord *record)
 {
     Handle handle = 0;

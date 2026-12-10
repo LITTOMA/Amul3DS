@@ -122,6 +122,7 @@ void __wrap_exit(int rc)
     svcCloseHandle(sessionManager.replySemaphore);
     svcCloseHandle(sessionManager.PXISRV11CommandReceivedEvent);
     svcCloseHandle(sessionManager.PXISRV11ReplySentEvent);
+    RawProgram_Exit();
 
     //__libc_fini_array();
     __sync_fini();

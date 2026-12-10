@@ -1,5 +1,6 @@
 #include <string.h>
 
+#include "common.h"
 #include "raw_program.h"
 
 static RecursiveLock g_rawProgramLock;
@@ -8,6 +9,44 @@ static u32 g_rawProgramStagedCount;
 static u32 g_rawProgramPublishedCount;
 static u32 g_rawProgramGeneration;
 static bool g_rawProgramStaging;
+static bool g_rawProgramPublished;
+static u32 g_earlySdTitleQueries;
+static u32 g_firstEarlySdTitleCommand;
+static u64 g_firstEarlySdTitleTick;
+static Handle g_holdTimer;
+static bool g_holdActive;
+static bool g_holdUsed;
+static bool g_holdReleasePending;
+static u32 g_heldRequests;
+static u32 g_holdOutcome;
+static u64 g_holdReleaseTick;
+
+static bool isSdTitleQuery(u32 commandId, u32 param1, u32 param2)
+{
+    return (commandId == 1 && (param1 & 0xFF) == MEDIATYPE_SD) ||
+           (commandId == 2 && (param2 & 0xFF) == MEDIATYPE_SD) ||
+           (commandId == 0x48 && param1 == MEDIATYPE_SD);
+}
+
+static bool isEarlySdTitleQuery(u32 commandId, u32 param1, u32 param2)
+{
+    return (commandId == 1 && (param1 & 0xFF) == MEDIATYPE_SD) ||
+           (commandId == 2 && (param2 & 0xFF) == MEDIATYPE_SD);
+}
+
+static void releaseHoldLocked(u32 outcome, bool signalSender)
+{
+    if(!g_holdActive)
+        return;
+
+    g_holdActive = false;
+    svcCancelTimer(g_holdTimer);
+    svcClearTimer(g_holdTimer);
+    g_holdOutcome = outcome;
+    g_holdReleaseTick = svcGetSystemTick();
+    if(signalSender)
+        g_holdReleasePending = true;
+}
 
 static bool rawProgramRecordIsValid(const RawProgramRecord *record)
 {
@@ -35,7 +74,92 @@ void RawProgram_Init(void)
     g_rawProgramPublishedCount = 0;
     g_rawProgramGeneration = 0;
     g_rawProgramStaging = false;
+    g_rawProgramPublished = false;
+    g_earlySdTitleQueries = 0;
+    g_firstEarlySdTitleCommand = 0;
+    g_firstEarlySdTitleTick = 0;
+    g_holdTimer = 0;
+    g_holdActive = false;
+    g_holdUsed = false;
+    g_holdReleasePending = false;
+    g_heldRequests = 0;
+    g_holdOutcome = RAW_HOLD_NONE;
+    g_holdReleaseTick = 0;
     RecursiveLock_Init(&g_rawProgramLock);
+    assertSuccess(svcCreateTimer(&g_holdTimer, RESET_ONESHOT));
+}
+
+void RawProgram_Exit(void)
+{
+    if(g_holdTimer != 0)
+    {
+        svcCancelTimer(g_holdTimer);
+        svcCloseHandle(g_holdTimer);
+        g_holdTimer = 0;
+    }
+}
+
+Handle RawProgram_GetHoldTimer(void)
+{
+    return g_holdTimer;
+}
+
+bool RawProgram_ShouldHold(u32 commandId, u32 param1, u32 param2)
+{
+    if(!isSdTitleQuery(commandId, param1, param2))
+        return false;
+
+    RecursiveLock_Lock(&g_rawProgramLock);
+    bool shouldHold = g_holdActive;
+    RecursiveLock_Unlock(&g_rawProgramLock);
+    return shouldHold;
+}
+
+void RawProgram_NoteAmReceived(u32 commandId, u32 param1, u32 param2)
+{
+    if(!isSdTitleQuery(commandId, param1, param2))
+        return;
+
+    RecursiveLock_Lock(&g_rawProgramLock);
+    if(g_holdActive)
+        g_heldRequests++;
+    RecursiveLock_Unlock(&g_rawProgramLock);
+}
+
+void RawProgram_NoteAmSent(u32 commandId, u32 param1, u32 param2)
+{
+    // Count only SD title count/list queries (commands 1 and 2) actually
+    // forwarded to Process9 before catalog publication.  0x48 is excluded
+    // because Rosalina's own database check issues it before arming the hold.
+    if(!isEarlySdTitleQuery(commandId, param1, param2))
+        return;
+
+    RecursiveLock_Lock(&g_rawProgramLock);
+    if(!g_rawProgramPublished)
+    {
+        if(g_earlySdTitleQueries++ == 0)
+        {
+            g_firstEarlySdTitleCommand = commandId;
+            g_firstEarlySdTitleTick = svcGetSystemTick();
+        }
+    }
+    RecursiveLock_Unlock(&g_rawProgramLock);
+}
+
+void RawProgram_ExpireHold(void)
+{
+    RecursiveLock_Lock(&g_rawProgramLock);
+    releaseHoldLocked(RAW_HOLD_TIMED_OUT, false);
+    RecursiveLock_Unlock(&g_rawProgramLock);
+}
+
+bool RawProgram_TakeHoldRelease(void)
+{
+    RecursiveLock_Lock(&g_rawProgramLock);
+    bool pending = g_holdReleasePending;
+    g_holdReleasePending = false;
+    RecursiveLock_Unlock(&g_rawProgramLock);
+    return pending;
 }
 
 bool RawProgram_IsReady(void)
@@ -176,7 +300,10 @@ bool RawProgram_HandleLocalCommand(u32 *cmdbuf)
         {
             g_rawProgramPublishedCount = g_rawProgramStagedCount;
             g_rawProgramStaging = false;
+            g_rawProgramPublished = true;
         }
+        releaseHoldLocked(RAW_HOLD_RELEASED_BY_COMMIT, true);
+        g_holdUsed = true;
         u32 count = g_rawProgramPublishedCount;
         u32 generation = g_rawProgramGeneration;
         RecursiveLock_Unlock(&g_rawProgramLock);
@@ -213,6 +340,69 @@ bool RawProgram_HandleLocalCommand(u32 *cmdbuf)
         else
             memset(cmdbuf + 2, 0, sizeof(RawProgramRecord));
         RecursiveLock_Unlock(&g_rawProgramLock);
+        return true;
+    }
+
+    if(commandId == RAW_PROGRAM_CMD_STATUS)
+    {
+        if(cmdbuf[0] != IPC_MakeHeader(RAW_PROGRAM_CMD_STATUS, 0, 0))
+        {
+            cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_STATUS, 1, 0);
+            cmdbuf[1] = (Result)-1;
+            return true;
+        }
+
+        RecursiveLock_Lock(&g_rawProgramLock);
+        cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_STATUS, 9, 0);
+        cmdbuf[1] = 0;
+        cmdbuf[2] = g_earlySdTitleQueries;
+        cmdbuf[3] = g_firstEarlySdTitleCommand;
+        cmdbuf[4] = (u32)g_firstEarlySdTitleTick;
+        cmdbuf[5] = (u32)(g_firstEarlySdTitleTick >> 32);
+        cmdbuf[6] = g_heldRequests;
+        cmdbuf[7] = g_holdOutcome;
+        cmdbuf[8] = (u32)g_holdReleaseTick;
+        cmdbuf[9] = (u32)(g_holdReleaseTick >> 32);
+        RecursiveLock_Unlock(&g_rawProgramLock);
+        return true;
+    }
+
+    if(commandId == RAW_PROGRAM_CMD_HOLD_SD_QUERIES)
+    {
+        if(cmdbuf[0] != IPC_MakeHeader(RAW_PROGRAM_CMD_HOLD_SD_QUERIES, 1, 0))
+        {
+            cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_HOLD_SD_QUERIES, 1, 0);
+            cmdbuf[1] = (Result)-1;
+            return true;
+        }
+
+        u32 timeoutMs = cmdbuf[1];
+        Result res = (Result)-1;
+
+        RecursiveLock_Lock(&g_rawProgramLock);
+        if(timeoutMs == 0)
+        {
+            releaseHoldLocked(RAW_HOLD_RELEASED, true);
+            res = 0;
+        }
+        else if(!g_holdUsed && !g_holdActive && !g_rawProgramPublished &&
+                g_rawProgramPublishedCount == 0)
+        {
+            if(timeoutMs > RAW_PROGRAM_HOLD_MAX_MS)
+                timeoutMs = RAW_PROGRAM_HOLD_MAX_MS;
+            svcClearTimer(g_holdTimer);
+            res = svcSetTimer(g_holdTimer, (s64)timeoutMs * 1000000LL, 0);
+            if(R_SUCCEEDED(res))
+            {
+                g_holdActive = true;
+                g_holdUsed = true;
+                g_holdOutcome = RAW_HOLD_ACTIVE;
+            }
+        }
+        RecursiveLock_Unlock(&g_rawProgramLock);
+
+        cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_HOLD_SD_QUERIES, 1, 0);
+        cmdbuf[1] = res;
         return true;
     }
 

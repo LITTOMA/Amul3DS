@@ -41,4 +41,18 @@ Result PxiTraceClient_RawImageQueries(u32 action, const u32 *arguments,
 Result PxiTraceClient_BeginRawPrograms(u32 *generation);
 Result PxiTraceClient_AddRawProgram(RawProgramRecord *record, u32 *index);
 Result PxiTraceClient_CommitRawPrograms(u32 *count, u32 *generation);
+typedef struct RawProgramStatus
+{
+    u32 earlySdTitleQueries;
+    u32 firstEarlyCommand;
+    u64 firstEarlyTick;
+    u32 heldRequests;
+    u32 holdOutcome;
+    u64 holdReleaseTick;
+} RawProgramStatus;
+
 Result PxiTraceClient_GetRawProgram(u32 index, RawProgramRecord *record);
+Result PxiTraceClient_HoldSdTitleQueries(u32 timeoutMs);
+// Reports early SD title-list queries (cmd 1/2 sent before publication) and
+// the boot-time SD query hold state.
+Result PxiTraceClient_GetRawProgramStatus(RawProgramStatus *status);

@@ -631,9 +631,16 @@ static char rawImgDatabaseLogBuffer[512];
 typedef enum
 {
     RAWIMG_DATABASE_READY = 0,
-    RAWIMG_DATABASE_INITIALIZED_REBOOT = 1,
-    RAWIMG_DATABASE_USE_COMPATIBILITY = 2,
+    RAWIMG_DATABASE_CREATED = 1,          // created and already reported usable
+    RAWIMG_DATABASE_CREATED_PENDING = 2,  // created, usable only after reboot
+    RAWIMG_DATABASE_USE_COMPATIBILITY = 3,
 } RawImageDatabaseState;
+
+// Written right before the automatic first-boot reboot.  If the database
+// still needs creating on the next boot, do not reboot again.
+#define RAWIMG_DATABASE_REBOOT_MARKER RAWIMG_CONFIG_DIRECTORY "/.dbinit-reboot"
+// 0 disables the boot-time SD query hold (rollback switch).
+#define RAWIMG_HOME_QUERY_HOLD_MS 10000U
 
 static Result MiscellaneousMenu_QueryRawTitleDatabase(Handle amHandle,
                                                        bool *available)
@@ -682,9 +689,9 @@ static void MiscellaneousMenu_WriteRawTitleDatabaseLog(
         return;
 
     const char *decision = state == RAWIMG_DATABASE_READY ? "ready" :
-                           state == RAWIMG_DATABASE_INITIALIZED_REBOOT ?
-                           "initialized-reboot-required" :
-                           "compatibility-fallback";
+                           state == RAWIMG_DATABASE_CREATED ? "created" :
+                           state == RAWIMG_DATABASE_CREATED_PENDING ?
+                           "created-pending" : "compatibility-fallback";
     int length = sprintf(
         rawImgDatabaseLogBuffer,
         "ROM Launcher SD title database initialization\n"
@@ -743,6 +750,7 @@ static RawImageDatabaseState MiscellaneousMenu_EnsureRawTitleDatabase(void)
         }
         svcSleepThread(10 * 1000 * 1000LL);
     }
+    srvSetBlockingPolicy(false);
 
     RawImageDatabaseState state = RAWIMG_DATABASE_USE_COMPATIBILITY;
     if(R_SUCCEEDED(serviceResult))
@@ -760,14 +768,10 @@ static RawImageDatabaseState MiscellaneousMenu_EnsureRawTitleDatabase(void)
             verifyResult = MiscellaneousMenu_QueryRawTitleDatabase(
                 amHandle, &verifyAvailable
             );
-
-            // Even if AM makes the new database visible immediately, keep
-            // this boot free of virtual titles.  HOME Menu may already have
-            // cached the earlier unavailable state; the next cold boot gives
-            // every official consumer one stable database generation.
-            if(R_SUCCEEDED(initializeResult) ||
-               (R_SUCCEEDED(verifyResult) && verifyAvailable))
-                state = RAWIMG_DATABASE_INITIALIZED_REBOOT;
+            if(R_SUCCEEDED(verifyResult) && verifyAvailable)
+                state = RAWIMG_DATABASE_CREATED;
+            else if(R_SUCCEEDED(initializeResult))
+                state = RAWIMG_DATABASE_CREATED_PENDING;
         }
         svcCloseHandle(amHandle);
     }
@@ -777,6 +781,149 @@ static RawImageDatabaseState MiscellaneousMenu_EnsureRawTitleDatabase(void)
         initializeResult, verifyResult, verifyAvailable, state
     );
     return state;
+}
+
+static bool MiscellaneousMenu_RawSdFileExists(const char *path)
+{
+    IFile file = {0};
+    if(R_FAILED(IFile_Open(&file, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""),
+                           fsMakePath(PATH_ASCII, path), FS_OPEN_READ)))
+        return false;
+    IFile_Close(&file);
+    return true;
+}
+
+static void MiscellaneousMenu_DeleteRawSdFile(const char *path)
+{
+    FS_Archive archive = 0;
+    if(R_SUCCEEDED(FSUSER_OpenArchive(&archive, ARCHIVE_SDMC,
+                                      fsMakePath(PATH_EMPTY, ""))))
+    {
+        FSUSER_DeleteFile(archive, fsMakePath(PATH_ASCII, path));
+        FSUSER_CloseArchive(archive);
+    }
+}
+
+static bool MiscellaneousMenu_CreateRawSdFile(const char *directory,
+                                              const char *path)
+{
+    FS_Archive archive = 0;
+    Result res = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC,
+                                    fsMakePath(PATH_EMPTY, ""));
+    if(R_SUCCEEDED(res))
+        res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, "/luma");
+    if(R_SUCCEEDED(res))
+        res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, directory);
+    if(archive != 0)
+        FSUSER_CloseArchive(archive);
+
+    IFile file = {0};
+    if(R_SUCCEEDED(res))
+        res = IFile_Open(&file, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""),
+                         fsMakePath(PATH_ASCII, path),
+                         FS_OPEN_CREATE | FS_OPEN_WRITE);
+    if(R_SUCCEEDED(res))
+        IFile_Close(&file);
+    return R_SUCCEEDED(res);
+}
+
+static void MiscellaneousMenu_AppendRawTitleDatabaseLog(u32 length)
+{
+    IFile file = {0};
+    u64 size = 0, written = 0;
+    if(R_FAILED(IFile_Open(&file, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""),
+                           fsMakePath(PATH_ASCII, RAWIMG_DATABASE_LOG_PATH),
+                           FS_OPEN_CREATE | FS_OPEN_WRITE)))
+        return;
+    if(R_SUCCEEDED(IFile_GetSize(&file, &size)))
+    {
+        file.pos = size;
+        IFile_Write(&file, &written, rawImgDatabaseLogBuffer, length,
+                    FS_WRITE_FLUSH);
+    }
+    IFile_Close(&file);
+}
+
+static const char *MiscellaneousMenu_GetRawHoldOutcomeName(u32 outcome)
+{
+    switch(outcome)
+    {
+        case RAW_HOLD_NONE:               return "none";
+        case RAW_HOLD_ACTIVE:             return "active";
+        case RAW_HOLD_RELEASED_BY_COMMIT: return "released-by-commit";
+        case RAW_HOLD_RELEASED:           return "released";
+        case RAW_HOLD_TIMED_OUT:          return "timed-out";
+        default:                          return "unknown";
+    }
+}
+
+static void MiscellaneousMenu_LogRawPublicationLine(
+    const char *outcome, Result holdResult, Result statusResult,
+    const RawProgramStatus *status)
+{
+    const u32 ticksPerMs = SYSCLOCK_ARM11 / 1000;
+    int length = sprintf(
+        rawImgDatabaseLogBuffer,
+        "publication=%s hold_result=%08lx status_result=%08lx "
+        "hold_outcome=%s held_requests=%lu early_sd_title_queries=%lu "
+        "first_early_command=%lx first_early_ms=%lu released_ms=%lu "
+        "published_ms=%lu\n",
+        outcome, (u32)holdResult, (u32)statusResult,
+        MiscellaneousMenu_GetRawHoldOutcomeName(status->holdOutcome),
+        status->heldRequests, status->earlySdTitleQueries,
+        status->firstEarlyCommand,
+        (u32)(status->firstEarlyTick / ticksPerMs),
+        (u32)(status->holdReleaseTick / ticksPerMs),
+        (u32)(svcGetSystemTick() / ticksPerMs)
+    );
+    MiscellaneousMenu_AppendRawTitleDatabaseLog((u32)length);
+}
+
+// Logs the publication/hold summary on every boot and triggers a one-shot
+// fallback reboot only when a newly created database still raced HOME Menu.
+static void MiscellaneousMenu_FinishRawPublication(RawImageDatabaseState state,
+                                                   Result holdResult)
+{
+    RawProgramStatus status;
+    Result statusResult = PxiTraceClient_GetRawProgramStatus(&status);
+    bool isFresh = state == RAWIMG_DATABASE_CREATED ||
+                   state == RAWIMG_DATABASE_CREATED_PENDING;
+    bool homeMayBeStale = state == RAWIMG_DATABASE_CREATED_PENDING ||
+                          R_FAILED(statusResult) || R_FAILED(holdResult) ||
+                          status.earlySdTitleQueries != 0 ||
+                          status.holdOutcome == RAW_HOLD_TIMED_OUT;
+    bool rebootedBefore = isFresh &&
+        MiscellaneousMenu_RawSdFileExists(RAWIMG_DATABASE_REBOOT_MARKER);
+
+    const char *outcome = !isFresh ? "not-fresh" :
+                          !homeMayBeStale ? "shown-this-boot" :
+                          rebootedBefore ? "reboot-suppressed-after-previous-attempt" :
+                          "automatic-reboot";
+    MiscellaneousMenu_LogRawPublicationLine(outcome, holdResult,
+                                            statusResult, &status);
+
+    if(!isFresh || !homeMayBeStale || rebootedBefore ||
+       !MiscellaneousMenu_CreateRawSdFile(RAWIMG_CONFIG_DIRECTORY,
+                                          RAWIMG_DATABASE_REBOOT_MARKER))
+        return;
+
+    // NS is already serving HOME Menu at this point; use its ordinary reset
+    // path (as Rosalina's Reboot entry does), not an immediate hardware reset
+    // that could interrupt HOME's first-boot extdata creation.
+    Result rebootResult = (Result)-1;
+    for(u32 attempt = 0; attempt < 50 && R_FAILED(rebootResult); attempt++)
+    {
+        rebootResult = APT_HardwareResetAsync();
+        if(R_FAILED(rebootResult))
+            svcSleepThread(100 * 1000 * 1000LL);
+    }
+    if(R_FAILED(rebootResult))
+    {
+        int length = sprintf(rawImgDatabaseLogBuffer,
+                             "automatic-reboot-failed result=%08lx\n",
+                             (u32)rebootResult);
+        MiscellaneousMenu_AppendRawTitleDatabaseLog((u32)length);
+    }
 }
 
 static u32 MiscellaneousMenu_ReadLe32(const u8 *p)
@@ -1169,6 +1316,50 @@ static bool MiscellaneousMenu_IsRawImageName(const u16 *name)
     return (a == '3' && b == 'd' && c == 's') ||
            (a == 'c' && b == 'x' && c == 'i') ||
            (a == 'c' && b == 'i' && c == 'a');
+}
+
+// Fast directory-entry check so boot preparation can finish AM database work
+// and arm the SD query hold before parsing headers of every ROM in /games.
+// Deliberately does not create /games or open any file.
+static bool MiscellaneousMenu_RawGamesDirectoryHasImages(void)
+{
+    FS_Archive archive = 0;
+    Handle directory = 0;
+    bool hasImages = false;
+    u32 entriesRead = 0;
+
+    if(R_FAILED(FSUSER_OpenArchive(&archive, ARCHIVE_SDMC,
+                                   fsMakePath(PATH_EMPTY, ""))))
+        return false;
+    if(R_FAILED(FSUSER_OpenDirectory(&directory, archive,
+                                     fsMakePath(PATH_ASCII,
+                                                RAWIMG_ROM_DIRECTORY))))
+        goto cleanup;
+
+    while(!hasImages &&
+          R_SUCCEEDED(FSDIR_Read(directory, &entriesRead,
+                                 RAWIMG_DIRECTORY_BATCH,
+                                 rawImgDirectoryEntries)) &&
+          entriesRead != 0)
+    {
+        for(u32 i = 0; i < entriesRead; i++)
+        {
+            const FS_DirectoryEntry *entry = &rawImgDirectoryEntries[i];
+            if((entry->attributes & 1) == 0 &&
+               MiscellaneousMenu_IsRawImageName(entry->name))
+            {
+                hasImages = true;
+                break;
+            }
+        }
+    }
+
+cleanup:
+    if(directory != 0)
+        FSDIR_Close(directory);
+    if(archive != 0)
+        FSUSER_CloseArchive(archive);
+    return hasImages;
 }
 
 static const char *MiscellaneousMenu_GetRawSourceName(u32 sourceKind)
@@ -1977,10 +2168,7 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
     memset(rawImgAutoPrepareSnapshot, 0, sizeof(rawImgAutoPrepareSnapshot));
     MiscellaneousMenu_ClearRawSaveActiveMarker();
     MiscellaneousMenu_RecordRawImageAutoPrepare(1, 0xFFFFFFFF, 0, NULL);
-    detectedCount = MiscellaneousMenu_DetectRawImages(
-        rawImgDetectedInfo, RAWIMG_FILE_POOL_CAPACITY
-    );
-    if(detectedCount == 0)
+    if(!MiscellaneousMenu_RawGamesDirectoryHasImages())
     {
         MiscellaneousMenu_RecordRawImageAutoPrepare(1, 0, (Result)-1, NULL);
         return false;
@@ -1988,15 +2176,23 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
 
     RawImageDatabaseState databaseState =
         MiscellaneousMenu_EnsureRawTitleDatabase();
-    if(databaseState == RAWIMG_DATABASE_INITIALIZED_REBOOT)
-    {
-        // AM has created the official SD title database.  Publish nothing on
-        // this boot; after one cold reboot HOME Menu will traverse the same
-        // normal database-backed path as a console that already had dbs.
-        MiscellaneousMenu_RecordRawImageAutoPrepare(
-            11, detectedCount, 0, NULL
+    if(databaseState == RAWIMG_DATABASE_READY)
+        MiscellaneousMenu_DeleteRawSdFile(RAWIMG_DATABASE_REBOOT_MARKER);
+
+    Result holdResult = 0;
+    if(RAWIMG_HOME_QUERY_HOLD_MS != 0)
+        holdResult = PxiTraceClient_HoldSdTitleQueries(
+            RAWIMG_HOME_QUERY_HOLD_MS
         );
-        return false;
+
+    detectedCount = MiscellaneousMenu_DetectRawImages(
+        rawImgDetectedInfo, RAWIMG_FILE_POOL_CAPACITY
+    );
+    if(detectedCount == 0)
+    {
+        res = (Result)-1;
+        MiscellaneousMenu_RecordRawImageAutoPrepare(1, 0, res, NULL);
+        goto failure;
     }
 
     res = PxiTraceClient_GetRawImageDiagnostic(diagnostic);
@@ -2158,6 +2354,7 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
         }
     }
     rawImgHeldCount = successfulCount;
+    MiscellaneousMenu_FinishRawPublication(databaseState, holdResult);
     return true;
 
 failure:
@@ -2172,10 +2369,19 @@ failure:
                 RAWIMG_ACTION_ABORT_SOURCES : RAWIMG_ACTION_CANCEL,
             0, 0, 0, 0, diagnostic
         );
-        // Hide every staged record.  Dynamic Process9 entries remain
-        // unreachable and are reclaimed by reboot together with Process9.
+        // Hide every staged record and release any active SD query hold.
+        // Dynamic Process9 entries remain unreachable and are reclaimed by
+        // reboot together with Process9.
         PxiTraceClient_BeginRawPrograms(NULL);
-        PxiTraceClient_CommitRawPrograms(NULL, NULL);
+        if(R_FAILED(PxiTraceClient_CommitRawPrograms(NULL, NULL)) &&
+           RAWIMG_HOME_QUERY_HOLD_MS != 0)
+            PxiTraceClient_HoldSdTitleQueries(0);
+        RawProgramStatus failedStatus;
+        Result failedStatusResult =
+            PxiTraceClient_GetRawProgramStatus(&failedStatus);
+        MiscellaneousMenu_LogRawPublicationLine(
+            "prepare-failed", holdResult, failedStatusResult, &failedStatus
+        );
         MiscellaneousMenu_ClearRawSaveActiveMarker();
         for(u32 i = 0; i < RAWIMG_FILE_POOL_CAPACITY; i++)
             if(rawImgPendingFiles[i].handle != 0)

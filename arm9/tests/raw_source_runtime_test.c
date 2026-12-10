@@ -212,16 +212,21 @@ static int32_t control(uint32_t action, uint32_t offset, uint32_t size,
     return (int32_t)command[1];
 }
 
-static void capturePath(void)
+static void capturePathOf(MockPath *path)
 {
     uintptr_t stack[0x6c / 4] = {0};
-    void *pathOwner = &capturedPath;
+    void *pathOwner = path;
     stack[0x44 / 4] = 0x22;
     stack[0x48 / 4] = (uintptr_t)&pathOwner;
     stack[0x60 / 4] = 0x44;
     stack[0x64 / 4] = 1;
     stack[0x68 / 4] = 0x66;
     rawSourceCapture(&captureOuter, (void *)0x87654321, stack);
+}
+
+static void capturePath(void)
+{
+    capturePathOf(&capturedPath);
 }
 
 static void configureSource(uint32_t titleLow)
@@ -338,6 +343,19 @@ int main(void)
     // An unarmed capture hook must ignore unrelated SD opens.
     capturePath();
     assert(capturedPath.refs == 0 && capture.outer == NULL);
+
+    // Even while armed, non-/games/ SD opens from other processes must be
+    // ignored so a quickly-closed file cannot leave a dangling capture.outer.
+    static const char otherAscii[] = "/Nintendo 3DS/title.db";
+    MockPath otherPath = {0};
+    otherPath.buffer = otherPath.text;
+    otherPath.length = sizeof(otherAscii) - 1;
+    for(uint32_t i = 0; i < sizeof(otherAscii); i++)
+        otherPath.text[i] = (uint16_t)otherAscii[i];
+    assert(control(RAW_SOURCE_ARM, 0, 0, 0, 0) == 0);
+    capturePathOf(&otherPath);
+    assert(otherPath.refs == 0 && capture.outer == NULL);
+    assert(control(RAW_SOURCE_CANCEL, 0, 0, 0, 0) == 0);
 
     // The 0x400-byte path object is copied and released during configure.
     configureSource(1);

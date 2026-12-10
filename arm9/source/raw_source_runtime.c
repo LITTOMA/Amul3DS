@@ -194,10 +194,29 @@ static void dropLast(void)
     clearWords(source, sizeof(*source));
 }
 
+static bool isRawGamesPath(const RawPathHeader *path)
+{
+    static const char prefix[] = "/games/";
+    const uint16_t *text = path->text;
+    if(text == NULL || path->length <= 7 || path->length > 0xfd)
+        return false;
+    for(uint32_t i = 0; i < 7; i++)
+    {
+        uint16_t c = text[i];
+        if(c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+        if(c != (uint16_t)prefix[i])
+            return false;
+    }
+    return true;
+}
+
 void rawSourceCapture(void *outer, void *context, const uintptr_t *stack)
 {
     // Every SD open in Process9 passes through this hook.  Capture is armed
-    // only during boot preparation and must not contend with raw reads later.
+    // only while Rosalina opens a ROM under /games/ and must ignore unrelated
+    // SD opens from other sysmodules/HOME (which may close and free `outer`
+    // before configure() runs).
     if(!armed) return;
 
     RawLockGuard guard;
@@ -207,7 +226,8 @@ void rawSourceCapture(void *outer, void *context, const uintptr_t *stack)
         // Proven OpenSdFile prologue: stack[0x44/4]=arg2,
         // stack[0x48/4]=shared path owner. Retain NOW, not after its destructor.
         void **pathOwner = (void **)stack[0x48 / 4];
-        if(pathOwner != NULL && *pathOwner != NULL && stack[0x64 / 4] == 1)
+        if(pathOwner != NULL && *pathOwner != NULL && stack[0x64 / 4] == 1 &&
+           isRawGamesPath((const RawPathHeader *)*pathOwner))
         {
             capture.outer = outer;
             capture.context = context;

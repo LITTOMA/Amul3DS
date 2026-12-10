@@ -27,6 +27,24 @@
 #define RAW_PROGRAM_CMD_ADD            0x104U
 #define RAW_PROGRAM_CMD_COMMIT         0x105U
 #define RAW_PROGRAM_CMD_GET            0x106U
+// Reply (9 words): result, early SD title queries (cmd 1/2 sent before
+// publication), first early AM command ID, first early tick (low/high),
+// held request count, hold outcome, and hold release tick (low/high).
+#define RAW_PROGRAM_CMD_STATUS         0x107U
+// Request (1 word): timeoutMs (0 releases immediately; 1..30000 arms once).
+// Reply (1 word): result.
+#define RAW_PROGRAM_CMD_HOLD_SD_QUERIES 0x108U
+
+#define RAW_PROGRAM_HOLD_MAX_MS        30000U
+
+enum
+{
+    RAW_HOLD_NONE = 0,
+    RAW_HOLD_ACTIVE = 1,
+    RAW_HOLD_RELEASED_BY_COMMIT = 2,
+    RAW_HOLD_RELEASED = 3,
+    RAW_HOLD_TIMED_OUT = 4,
+};
 
 typedef struct RawProgramRecord
 {
@@ -53,9 +71,18 @@ typedef struct RawProgramRecord
 #define RAW_PROGRAM_RECORD_WORDS ((u32)(sizeof(RawProgramRecord) / sizeof(u32)))
 
 void RawProgram_Init(void);
+void RawProgram_Exit(void);
+Handle RawProgram_GetHoldTimer(void);
 bool RawProgram_IsReady(void);
 u32 RawProgram_Count(void);
 bool RawProgram_GetAt(u32 index, RawProgramRecord *record);
 bool RawProgram_Find(u32 titleIdLow, u32 titleIdHigh,
                      RawProgramRecord *record);
 bool RawProgram_HandleLocalCommand(u32 *cmdbuf);
+bool RawProgram_ShouldHold(u32 commandId, u32 param1, u32 param2);
+// Called when a pxi:am9 request is received from ARM11.
+void RawProgram_NoteAmReceived(u32 commandId, u32 param1, u32 param2);
+// Called right before a pxi:am9 request is forwarded to Process9.
+void RawProgram_NoteAmSent(u32 commandId, u32 param1, u32 param2);
+void RawProgram_ExpireHold(void);
+bool RawProgram_TakeHoldRelease(void);
