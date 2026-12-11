@@ -11,11 +11,11 @@
 ![Rosalina menu screenshot](img/rosalina_menu_v1321.png)
 
 ## Description
-**Amul3DS** builds on **Luma3DS** to add direct, install-free `.3ds` / `.cxi` / decrypted `.cia` launching from `sdmc:/games` with per-ROM save isolation and live variant switching, while staying drop-in compatible with the standard `/luma/` directory layout and 3DS homebrew ecosystem.
+**Amul3DS** builds on **Luma3DS** to add direct, install-free `.3ds` / `.cxi` / `.cia` launching from `sdmc:/games` with per-ROM save isolation and live variant switching, while staying drop-in compatible with the standard `/luma/` directory layout and 3DS homebrew ecosystem.
 
 Alongside everything upstream Luma3DS provides:
 * **Direct ROM Launcher** (Amul3DS addition):
-    * Launch `.3ds`, `.cxi`, and decrypted base-game `.cia` files directly from `sdmc:/games` on HOME Menu without installing them
+    * Launch `.3ds`, `.cxi`, and base-game `.cia` files directly from `sdmc:/games` on HOME Menu without installing them (CIA files only require an unencrypted outer title-key layer; inner NCCH/CXI standard AES-CTR, fixed/zero-key, and no-crypto formats are all supported)
     * Works on the very first boot even on a brand-new SD card with no title database
     * Switch between multiple ROM variants sharing a TitleID on the fly in Rosalina without rebooting
     * Automatic per-variant save directory isolation under `sdmc:/luma/saves/<TitleID>/<RomId>`
@@ -56,7 +56,7 @@ Use **Rosalina → ROM Launcher → Select ROM variant** to switch between varia
 
 Each image has a stable `RomId` derived from its normalized path, file size, and container/NCCH identity. Directory saves are isolated under `sdmc:/luma/saves/<TitleID>/<RomId>`.
 
-NCCH content may use standard retail encryption, fixed/zero-key encryption, or the NCCH no-crypto format. CIA files are read without installation, but their outer content layer must already be decrypted. CIA title-key AES-CBC content encryption is deliberately rejected; this restriction is independent of the encryption mode used by the NCCH inside the CIA. A CIA is accepted only when it is a normal `00040000` application and TMD content index 0 is an executable CXI; update (`0004000E`) and DLC (`0004008C`) CIAs are not exposed as games.
+Inner NCCH/CXI content (whether inside `.3ds`, `.cxi`, or `.cia`) may use standard retail AES-CTR encryption, fixed/zero-key encryption, or the NCCH no-crypto format. CIA files are read without installation as long as their outer CIA content layer does not use title-key AES-CBC encryption; this outer-layer restriction is independent of the encryption mode used by the inner NCCH/CXI. A CIA is accepted only when it is a normal `00040000` application and TMD content index 0 is an executable CXI; update (`0004000E`) and DLC (`0004008C`) CIAs are not exposed as games.
 
 Installed updates still use the normal system launch composition. The raw image supplies the base title, while an installed update with the matching low TitleID continues through the official installed-content path. The update ExeFS/exheader therefore supplies the running program and the base RomFS remains available; update RomFS, when present, is exposed through the normal update-RomFS path.
 
